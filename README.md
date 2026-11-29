@@ -143,7 +143,7 @@ your settings are kept. If the installer says `~/.local/bin` is not on your
 | | |
 |---|---|
 | **Automatically**, when git does not track them | `.env`, `.env.*`, `*.env`, `.dev.vars`, `.npmrc`, `*.tfvars`, `google-services.json`, `GoogleService-Info.plist`, `firebase_options.dart`, `*firebase-adminsdk*.json`, `serviceAccount*.json`, `service-account*.json`, `.runtimeconfig.json`, `credentials*.json`, `secrets*`, `key.properties`, `keystore.properties`, `*.jks`, `*.keystore`, `*.p8`, `*.p12`, `*.pem`, `*.mobileprovision` |
-| **Never** | files git tracks; `*.example`, `*.sample`, `*.template`, `*.dist`; `local.properties`; `node_modules`, `build`, `dist`, `Pods`, `.dart_tool`, `.gradle`, `.next`, Unity `Library`, virtualenvs; worktree copies (`.worktrees`, `.claude`); files over 50 MB |
+| **Never** | files git tracks; a temporary git worktree's copy of a file its main checkout has, byte for byte; `*.example`, `*.sample`, `*.template`, `*.dist`; `local.properties`; `node_modules`, `build`, `dist`, `Pods`, `.dart_tool`, `.gradle`, `.next`, Unity `Library`, virtualenvs; worktree copies (`.worktrees`, `.claude`); files over 50 MB |
 | **Your choice** | anything else (a `config/local.json`, a folder of certificates): add it in the window, or as a line in `extras.txt`. Use `exclude.txt` to skip something. |
 
 Your vault folder:
@@ -188,7 +188,8 @@ in your browser, but it is served only from your own Mac.
 - **Backups.** Automatic backup on or off, the password, the cloud folder and
   the USB drive (drives are never erased).
 - **Restore.** Every file missing from your projects in one list, and **Recover
-  from this copy** to rebuild the vault from an encrypted copy.
+  from this copy** to rebuild the vault from an encrypted copy. A missing file
+  you no longer need can be **Forgotten** (it moves to history).
 
 ## Commands
 
@@ -206,6 +207,7 @@ in your browser, but it is served only from your own Mac.
 | `vault offsite` / `vault offsite status` | Make encrypted copies now, everywhere set up / show where and when |
 | `vault usb now` / `vault usb remove` | Copy to the USB drive now / stop using it (its copies are kept) |
 | `vault password` | Change the backup password |
+| `vault forget <path>` / `vault unforget <path>` | Take a file whose project copy is gone out of the lists (it moves to `history/`, nothing is deleted) / bring it back |
 | `vault recover <copy>` | Bring back files from an encrypted copy (`.tar.gz.enc` or `.dmg`); only adds what the vault is missing |
 | `vault service` | Is the background job on? When did the last backup and copy run? |
 | `vault stop` / `vault start` | Turn the background job off (it stays off after a restart) / on |
@@ -465,7 +467,7 @@ Credential Manager instead; contributions are welcome.
 zsh tests/smoke.sh
 ```
 
-This runs `src/vault` against a throwaway folder: 74 checks covering backups,
+This runs `src/vault` against a throwaway folder: 81 checks covering backups,
 versions, restores, the secrets folder (pairs, conflicts, and that no file is
 ever deleted), both encrypted formats (including OpenSSL 3 as on Windows) and a
 USB copy on a disk image. It never touches your real vault, background job or

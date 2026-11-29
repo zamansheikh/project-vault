@@ -1198,6 +1198,13 @@ def paired_copy(body):
     return copy
 
 
+def api_forget(body):
+    rel = clean_rel(body.get("path", ""))
+    if not rel or not os.path.exists(inside(CUR, rel)):
+        raise ApiError(404, "Not in the vault: %s" % rel)
+    return run_script(["forget", rel])
+
+
 def api_secrets_adopt(body):
     rel = clean_rel(body.get("path", ""))
     if not rel or not os.path.exists(inside(ROOT, rel)):
@@ -1237,6 +1244,7 @@ def api_secrets_open(body):
 
 
 POST_ROUTES = {
+    "/api/forget": api_forget,
     "/api/secrets/adopt": api_secrets_adopt, "/api/secrets/resolve": api_secrets_resolve,
     "/api/secrets/unpair": api_secrets_unpair, "/api/secrets/open": api_secrets_open,
     "/api/sync": api_sync, "/api/offsite": api_offsite, "/api/restore": api_restore, "/api/extras/add": api_extras_add,

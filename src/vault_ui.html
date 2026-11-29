@@ -390,7 +390,7 @@ const STATUS = {
 const EXPLAIN = {
   ok: "The vault copy matches the file in the project.",
   changed: "The project's copy was edited after the last sync. The next sync (or Sync now) saves it as a new version.",
-  missing: "The project no longer has this file. The vault still does: use Restore to put it back.",
+  missing: "The project no longer has this file. The vault still does: use Restore to put it back, or Forget if it is no longer needed.",
   unwatched: "The project still has this file, but the vault no longer picks it up (git now tracks it, or it left the manual list). This copy is kept.",
   unknown: "Could not compare with the project's copy.",
 };
@@ -590,6 +590,7 @@ function renderFiles() {
         <button class="btn" data-act="restore-project">Restore all to project</button>
         <button class="btn" data-act="finder-project">Show in Finder</button>
         ${p.isGroup ? "" : `<button class="btn" data-act="add-here">Add files</button>`}
+        ${p.files.some(f => f.status === "missing") ? `<button class="btn danger" data-act="forget-project">Forget missing files…</button>` : ""}
       </div>
     </div>
     <table class="tbl files">
@@ -672,6 +673,7 @@ function renderDetail() {
         <a class="btn primary" href="${dl(f.path)}" download>Download</a>
         <button class="btn" data-act="restore-file">Restore to project</button>
         <button class="btn" data-act="finder-file">Show in Finder</button>
+        ${f.status === "missing" ? `<button class="btn danger" data-act="forget-file">Forget…</button>` : ""}
       </div>
     </div>
     <div class="section">
@@ -761,6 +763,21 @@ async function restore(body, question) {
     showOutput(r.ok ? "Restored" : "Restore had problems", r.output);
   } catch (e) { toast(e.message, true); }
   await refreshAll();
+}
+
+async function forget(paths, question) {
+  if (!confirm(question)) return;
+  const out = [];
+  let ok = true;
+  for (const path of paths) {
+    try { const r = await api("/api/forget", { path }); ok = ok && r.ok; out.push(r.output); }
+    catch (e) { ok = false; out.push(e.message); }
+  }
+  if (ok) toast((out[out.length - 1] || "Forgotten").trim().split("\n").pop()); else showOutput("Forget had problems", out.join("\n"));
+  S.file = null; S.fileData = null; renderDetailEmpty();
+  await loadSummary().catch(() => {});
+  if (S.project && S.summary.projects.some(p => p.name === S.project)) await selectProject(S.project);
+  else { S.project = null; S.projectData = null; renderFilesEmpty(); setHash(); }
 }
 
 async function openIn(what, path) {
@@ -1636,6 +1653,11 @@ $("#filesPane").addEventListener("click", e => {
       openIn("source", p.isGroup ? "" : p.name);
     } else if (act.dataset.act === "add-here") {
       openAdd(p.name);
+    } else if (act.dataset.act === "forget-project") {
+      const miss = p.files.filter(f => f.status === "missing");
+      forget(p.isGroup ? miss.map(f => f.path) : [p.name],
+        `Forget ${miss.length} missing file${miss.length > 1 ? "s" : ""} of ${p.name}?\n\nThe project no longer has ${miss.length > 1 ? "them" : "it"}. ` +
+        `They leave the vault's lists but are kept in its history (vault unforget brings them back). Files the project still has are not touched.`);
     }
     return;
   }
@@ -1661,6 +1683,9 @@ $("#detailPane").addEventListener("click", e => {
       break;
     case "compare": compare(); break;
     case "finder-file": openIn(f.status === "missing" ? "vaultfile" : "source", f.path); break;
+    case "forget-file":
+      forget([f.path], `Forget ${f.name}?\n\n${tilde(f.source)} no longer exists. It leaves the vault's lists but is kept in its history (vault unforget brings it back).`);
+      break;
     case "restore-file":
       restore({ path: f.path }, `Put the vault copy of ${f.name} (v${f.version}) back into the project?\n\n${tilde(f.source)}\n\nIf the project has a different copy, it is first saved in the vault history.`);
       break;

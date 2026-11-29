@@ -10,7 +10,7 @@ umask 077
 # BSD tools first: the script relies on macOS stat/cp/diff flags.
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
-VERSION="1.4.0"
+VERSION="1.4.1"
 APP_DIR="${0:A:h}"
 # Written by install.sh: ROOT (the folder that holds your projects) and VAULT.
 CONFIG="${VAULT_CONFIG:-$HOME/Library/Application Support/ProjectVault/config}"
@@ -66,6 +66,7 @@ typeset -A LHASH        # copy -> SHA-256 both sides had when last in sync
 typeset -A LSTATUS      # copy -> state found by sync_pairs
 typeset -A FOUND        # relative path -> project it belongs to
 typeset -A TOPCACHE     # directory -> git top level ("" when not in a repo)
+typeset -A MAINCACHE    # git top level -> its main checkout, when it is a linked worktree ("" otherwise)
 typeset -a EXCLUDE_LIST
 
 say()     { (( QUIET )) || print -r -- "$*" }
@@ -152,12 +153,24 @@ resolve_target() {
   print -r -- "$p"
 }
 
+# The main checkout of a linked git worktree (git worktree add), or "" for a
+# normal checkout. A worktree is a temporary second copy of a project.
+main_checkout() {
+  local top=$1
+  if [[ -z ${MAINCACHE[$top]+x} ]]; then
+    local -a g; g=( ${(f)"$(git -C "$top" rev-parse --path-format=absolute --git-dir --git-common-dir 2>/dev/null)"} )
+    if (( ${#g} == 2 )) && [[ ${g[1]} != "${g[2]}" && ${g[2]:t} == .git ]]; then MAINCACHE[$top]="${g[2]:h}"
+    else MAINCACHE[$top]=""; fi
+  fi
+  print -r -- "${MAINCACHE[$top]}"
+}
+
 # Fill FOUND with every file that should be in the vault.
 discover() {
   FOUND=()
   EXCLUDE_LIST=( ${(f)"$(read_list "$EXCLUDES")"} )
   local -a prune names skip
-  local n p f rel top
+  local n p f rel top main
   for n in $PRUNE_NAMES; do prune+=( -name "$n" -o ); done
   prune+=( -path "$VAULT" )
   for p in $EXCLUDE_LIST; do prune+=( -o -path "$ROOT/$p" ); done
@@ -170,6 +183,10 @@ discover() {
     if [[ -n $top ]]; then
       # Tracked files are already safe in git.
       git -C "${f:h}" ls-files --error-unmatch -- "${f:t}" >/dev/null 2>&1 && continue
+      # A worktree's copy of a file the main checkout has, byte for byte, is
+      # not a secret of its own (it would show as "missing" once the worktree is gone).
+      main="$(main_checkout "$top")"
+      [[ -n $main && -f "$main/${${f:A}#${top:A}/}" ]] && cmp -s "$f" "$main/${${f:A}#${top:A}/}" && continue
     fi
     FOUND[$rel]="$(project_for "$rel")"
   done < <(find "$ROOT" \( "${prune[@]}" \) -prune -o -type f \( "${names[@]}" \) ! \( "${skip[@]}" \) -print0 2>/dev/null)
@@ -581,6 +598,48 @@ cmd_resolve() {
   LHASH[$c]=$(fhash "$mf"); write_lstate
   logline "RESOLVED $c  kept the $keep's content"
   print -r -- "resolved  $c  =  $SREL/$m  (kept the $keep's content; the other is in history/)"
+}
+
+# vault forget <path>: take a file whose project copy is gone out of the vault's
+# lists. Nothing is deleted: its copy moves to history/<name>.forgotten_<date>,
+# next to its older versions, and `vault unforget` brings it back.
+cmd_forget() {
+  [[ -n $1 ]] || { warn "usage: vault forget <file or folder whose project copy is gone>"; return 2 }
+  local rel; rel=$(resolve_target "$1") || return 1
+  local -a files
+  if [[ -d "$CUR/$rel" ]]; then files=( "$CUR/$rel"/**/^.DS_Store(.DN) )
+  elif [[ -f "$CUR/$rel" ]]; then files=( "$CUR/$rel" )
+  else warn "nothing in the vault for: $rel"; return 1; fi
+  read_pairs
+  local f r stamp=$(date +%Y-%m-%d_%H%M%S) dest; local -i done=0 kept=0
+  for f in $files; do
+    r="${f#$CUR/}"
+    if [[ -e "$ROOT/$r" ]]; then print -r -- "kept      $r  (the project still has it)"; (( kept++ )); continue; fi
+    if [[ -n ${LMASTER[$r]+x} ]]; then print -r -- "kept      $r  (paired with $SREL/${LMASTER[$r]}; first: vault unpair $r)"; (( kept++ )); continue; fi
+    dest="$HIST/$r.forgotten_$stamp"
+    mkdir -p "${dest:h}" && mv "$f" "$dest" || { warn "could not move $r"; (( kept++ )); continue }
+    logline "FORGOT   $r  (moved to history/${dest#$HIST/})"
+    print -r -- "forgot    $r  (kept as history/${dest#$HIST/})"
+    (( done++ ))
+  done
+  find "$CUR/$rel" -type d -empty -delete 2>/dev/null
+  print -r -- "$done forgotten, $kept kept. Bring one back with: vault unforget <path>"
+}
+
+cmd_unforget() {
+  [[ -n $1 ]] || { warn "usage: vault unforget <file or folder>"; return 2 }
+  local rel; rel=$(resolve_target "$1") || return 1
+  local -a hits; local h r; typeset -A newest; local -i n=0
+  hits=( "$HIST/$rel".forgotten_*(N) "$HIST/$rel"/**/*.forgotten_*(DN) )
+  for h in $hits; do r="${${h#$HIST/}%.forgotten_*}"; [[ -z ${newest[$r]} || $h > ${newest[$r]} ]] && newest[$r]=$h; done
+  (( ${#newest} )) || { warn "nothing forgotten under: $rel"; return 1 }
+  for r in ${(ok)newest}; do
+    if [[ -e "$CUR/$r" ]]; then print -r -- "skipped   $r  (the vault already has a copy)"; continue; fi
+    mkdir -p "$CUR/${r:h}" && mv "${newest[$r]}" "$CUR/$r" || { warn "could not bring back $r"; continue }
+    logline "UNFORGOT $r"
+    print -r -- "back      $r"; (( n++ ))
+  done
+  print -r -- "$n brought back."
 }
 
 # Back up new and changed files. With $1 = 1, only report (vault status).
@@ -1457,6 +1516,9 @@ Secrets folder: $SECRETS  (the master copy of each secret; see pairs.txt in it)
   vault pair <master> <copy> [--keep master|project]   pair one master with a project file
   vault unpair <copy>         stop syncing a pair (both files are kept)
   vault resolve <copy> --keep master|project           settle a conflict (the other side goes to history)
+
+  vault forget <path>         take a file whose project copy is gone out of the lists (kept in history/)
+  vault unforget <path>       bring a forgotten file back
   vault ui                    open the Project Vault window in your browser
 
   vault offsite setup         keep encrypted copies in iCloud Drive or another cloud folder
@@ -1529,6 +1591,13 @@ case ${1:-help} in
     fi
     cmd_usb "$@" ;;
   check)   shift; cmd_check "$@" ;;
+  forget|unforget)
+    cmd=$1; shift
+    take_lock || exit 1
+    trap 'rm -rf "$LOCK"' EXIT
+    cmd_$cmd "$@"; rc=$?
+    (( rc == 0 )) && { QUIET=1; cmd_sync 0 >/dev/null 2>&1 }
+    exit $rc ;;
   adopt|pair|unpair|resolve|link|unlink)
     cmd=$1; shift
     [[ $cmd == link ]] && cmd=pair; [[ $cmd == unlink ]] && cmd=unpair   # names before 1.3.0

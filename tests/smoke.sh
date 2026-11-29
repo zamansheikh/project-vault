@@ -131,6 +131,25 @@ check "an old links.txt is renamed and still works" zsh -c "zsh '$V' check | gre
 check "vault link still works as the old name of pair" zsh -c "zsh '$V' link 2>&1 | grep -q 'usage: vault pair'"
 check "no secret was ever deleted"                test "$(count_files)" -ge "$before"
 
+# A temporary git worktree: copies of the main checkout's files are skipped,
+# its own files are kept; once it is gone, forget clears it from the lists.
+G="$P/acme/web"; W="$P/acme/web-wt"
+mkdir -p "$G" && (cd "$G" && git init -q && echo x > README.md && git add -A && git -c user.email=t@t -c user.name=t commit -qm init)
+echo 'WEB=1' > "$G/.env"; git -C "$G" worktree add -q -b wt "$W"
+cp "$G/.env" "$W/.env"; echo 'ONLY_IN_WT=1' > "$W/.env.local"
+vault sync -q >/dev/null
+check "a worktree's copy of a main file is skipped" test ! -e "$VA/current/acme/web-wt/.env"
+check "a worktree's own file is backed up"        test -f "$VA/current/acme/web-wt/.env.local"
+git -C "$G" worktree remove --force "$W"; vault sync -q >/dev/null
+check "status shows it missing once it is gone"   zsh -c "zsh '$V' status | grep -q 'MISSING.*web-wt/.env.local'"
+vault forget acme/web-wt >/dev/null
+check "forget takes it out of the lists"          zsh -c "! zsh '$V' status | grep -q 'web-wt'"
+check "forget keeps it in history"                zsh -c "ls -A '$VA/history/acme/web-wt/' | grep -q '^\.env\.local\.forgotten_'"
+vault forget notes/credentials.json >/dev/null
+check "forget keeps a file the project still has" test -f "$VA/current/notes/credentials.json"
+vault unforget acme/web-wt >/dev/null
+check "unforget brings it back"                   grep -qx 'ONLY_IN_WT=1' "$VA/current/acme/web-wt/.env.local"
+
 # Encrypted copy, with a throwaway keychain and password.
 TP=$(openssl rand -hex 16)
 security create-keychain -p "$TP" "$KC" && security unlock-keychain -p "$TP" "$KC" \

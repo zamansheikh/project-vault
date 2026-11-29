@@ -65,10 +65,10 @@ done
   || fail "/usr/bin/python3 (3.8 or newer) is needed for the Project Vault window"
 
 # ---------- folders ----------
-old_root="" old_vault=""
+old_root="" old_vault="" old_secrets=""
 if [[ -f $CONFIG ]]; then
   while IFS='=' read -r k v || [[ -n $k ]]; do
-    case $k in ROOT) old_root="${v/#\~/$HOME}" ;; VAULT) old_vault="${v/#\~/$HOME}" ;; esac
+    case $k in ROOT) old_root="${v/#\~/$HOME}" ;; VAULT) old_vault="${v/#\~/$HOME}" ;; SECRETS) old_secrets="$v" ;; esac
   done < "$CONFIG"
 fi
 ROOT="${ROOT:-${old_root:-$HOME/Documents}}"; ROOT="${ROOT/#\~/$HOME}"
@@ -112,7 +112,7 @@ cp "$HERE/src/vault" "$HERE/src/vault_ui.py" "$HERE/src/vault_ui.html" "$HERE/sr
   || fail "could not copy the program files"
 [[ -f "$HERE/assets/ProjectVault.icns" ]] && cp "$HERE/assets/ProjectVault.icns" "$APP_DIR/"
 chmod 755 "$APP_DIR/vault"
-{ print -r -- "ROOT=$ROOT"; print -r -- "VAULT=$VAULT"; } > "$CONFIG"
+{ print -r -- "ROOT=$ROOT"; print -r -- "VAULT=$VAULT"; [[ -n $old_secrets ]] && print -r -- "SECRETS=$old_secrets"; } > "$CONFIG"
 if (( agent_changed )); then
   xcrun clang -O2 -o "$APP_DIR/ProjectVaultAgent" "$APP_DIR/ProjectVaultAgent.c" \
     || fail "could not build the background helper (clang failed)"

@@ -212,6 +212,40 @@ in your browser, but it is served only from your own Mac.
 `acme/shop-backend/.env` for one file). It can also be relative to where you are:
 `vault restore .` inside a project restores that project.
 
+## One secrets folder (master copies)
+
+Project Vault can keep the **master copy** of every secret in one folder, the
+secrets folder (`<projects folder>/_Secrets` by default), while each project
+keeps a **real file** where its tools expect it. Project Vault keeps each master
+and its project copy identical, in both directions: edit either one.
+
+`_Secrets/pairs.txt` lists the pairs, one per line:
+
+```text
+android-signing/shop/keystore.properties  ->  acme/shop-app/android/key.properties
+projects/acme/shop-app/.env               ->  acme/shop-app/.env
+```
+
+| Command | What it does |
+|---|---|
+| `vault check [--all]` | Read-only report: every pair and its state, conflicts, project files not in the secrets folder yet (and those it already has, byte for byte), keystores that live only in a project |
+| `vault adopt <project> --dry-run` | Show where each of a project's secret files would go, without changing anything |
+| `vault adopt <project or file>` | Copy them into the secrets folder (`projects/<path>`, or the existing file with the same content) and pair them. The project files are not changed. |
+| `vault pair <master> <copy> [--keep master\|project]` | Pair one master with one project file |
+| `vault unpair <copy>` | Stop syncing a pair; both files stay |
+| `vault resolve <copy> --keep master\|project` | Settle a conflict |
+
+Each sync compares both files with the content they had at the last sync. When
+only one side changed, it is copied to the other. When both changed, nothing is
+written and `vault check` shows a conflict. A missing project copy is written
+from its master (a fresh clone), and a missing master is put back from the copy.
+**Nothing is deleted**: a file is saved in `history/` (`<name>.before-sync_<date>`)
+before it is overwritten, and both sides keep their full version history.
+
+Copies are real files, not symlinks, so Docker builds, tools that rewrite their
+config (`flutterfire configure`) and a missing secrets folder never break a
+project. Design notes: [docs/design-2.0.md](docs/design-2.0.md).
+
 ## Encrypted copies off your Mac
 
 Set up either or both:
@@ -376,7 +410,8 @@ folder. Add `~/Library/Application Support/ProjectVault/ProjectVaultAgent` under
 
 | File | What it sets |
 |---|---|
-| `~/Library/Application Support/ProjectVault/config` | `ROOT` (your projects folder) and `VAULT` (the vault folder). Change them by running `./install.sh --root …` again. |
+| `~/Library/Application Support/ProjectVault/config` | `ROOT` (your projects folder) and `VAULT` (the vault folder). Change them by running `./install.sh --root …` again. An optional `SECRETS=` line moves the secrets folder (default `<ROOT>/_Secrets`; it must be inside `ROOT`). |
+| `<secrets folder>/pairs.txt` | Master copy → project copy pairs (see [One secrets folder](#one-secrets-folder-master-copies)) |
 | `<vault>/extras.txt` | Extra files or folders to back up, one per line, relative to `ROOT` |
 | `<vault>/exclude.txt` | Paths never to back up (for example third-party code that ships `.env` files) |
 | `<vault>/offsite.conf` | `DEST=` (the cloud folder), `USB_UUID=` and `USB_NAME=` (the USB drive), `KEEP=` (copies to keep in each place; default 12) |

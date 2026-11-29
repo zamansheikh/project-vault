@@ -10,22 +10,28 @@ umask 077
 # BSD tools first: the script relies on macOS stat/cp/diff flags.
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 APP_DIR="${0:A:h}"
 # Written by install.sh: ROOT (the folder that holds your projects) and VAULT.
 CONFIG="${VAULT_CONFIG:-$HOME/Library/Application Support/ProjectVault/config}"
-typeset CFG_ROOT="" CFG_VAULT=""
+typeset CFG_ROOT="" CFG_VAULT="" CFG_SECRETS=""
 if [[ -f $CONFIG ]]; then
   while IFS='=' read -r _k _v || [[ -n $_k ]]; do
     case $_k in
-      ROOT)  CFG_ROOT="${_v/#\~/$HOME}" ;;
-      VAULT) CFG_VAULT="${_v/#\~/$HOME}" ;;
+      ROOT)    CFG_ROOT="${_v/#\~/$HOME}" ;;
+      VAULT)   CFG_VAULT="${_v/#\~/$HOME}" ;;
+      SECRETS) CFG_SECRETS="${_v/#\~/$HOME}" ;;
     esac
   done < "$CONFIG"
 fi
 ROOT="${VAULT_ROOT:-${CFG_ROOT:-$HOME/Documents}}"
 ROOT="${ROOT%/}"
 VAULT="${VAULT_DIR:-${CFG_VAULT:-$ROOT/_ProjectVault}}"
+# The secrets folder: the master copy of every secret (see docs/design-2.0.md).
+SECRETS="${VAULT_SECRETS:-${CFG_SECRETS:-$ROOT/_Secrets}}"
+SECRETS="${SECRETS%/}"
+PAIRS="$SECRETS/pairs.txt"
+SREL=""; [[ $SECRETS == "$ROOT/"* ]] && SREL="${SECRETS#$ROOT/}"
 CUR="$VAULT/current"
 HIST="$VAULT/history"
 STATE="$VAULT/.state"
@@ -55,6 +61,9 @@ PRUNE_NAMES=(
 )
 
 QUIET=0
+typeset -A LMASTER      # copy (relative to ROOT) -> its master (relative to SECRETS)
+typeset -A LHASH        # copy -> SHA-256 both sides had when last in sync
+typeset -A LSTATUS      # copy -> state found by sync_pairs
 typeset -A FOUND        # relative path -> project it belongs to
 typeset -A TOPCACHE     # directory -> git top level ("" when not in a repo)
 typeset -a EXCLUDE_LIST
@@ -165,9 +174,11 @@ discover() {
     FOUND[$rel]="$(project_for "$rel")"
   done < <(find "$ROOT" \( "${prune[@]}" \) -prune -o -type f \( "${names[@]}" \) ! \( "${skip[@]}" \) -print0 2>/dev/null)
 
-  # Extra files and folders listed by hand.
+  # Extra files and folders listed by hand, and always the secrets folder.
   local x
-  for x in ${(f)"$(read_list "$EXTRAS")"}; do
+  local -a xs; xs=( ${(f)"$(read_list "$EXTRAS")"} )
+  [[ -n $SREL && -d $SECRETS ]] && (( ! ${xs[(Ie)$SREL]} )) && xs+=( "$SREL" )
+  for x in $xs; do
     if [[ -d "$ROOT/$x" ]]; then
       while IFS= read -r -d '' f; do
         rel="${f#$ROOT/}"
@@ -182,6 +193,396 @@ discover() {
   done
 }
 
+# ---------- master copies in the secrets folder (docs/design-2.0.md) ----------
+# pairs.txt pairs a master (path inside SECRETS) with a copy (path inside ROOT):
+#   android-signing/shop/keystore.properties  ->  acme/shop-app/android/key.properties
+# Both are real files. sync_pairs keeps them identical; nothing is ever deleted,
+# and a file is saved in history/ before it is overwritten.
+LSTATE_FILE="$STATE/pairs.tsv"
+typeset -A STATUS_TEXT
+STATUS_TEXT=(
+  "in sync"          "in sync"
+  "copy out"         "the project copy is missing; it will be written from the master"
+  "project not here" "the project's folder is not on this Mac; nothing to do"
+  "both missing"     "neither the master nor the project copy exists"
+  "master back"      "the master is missing; it will be put back from the project copy"
+  "master changed"   "the master changed; the project copy will be updated"
+  "copy changed"     "the project copy changed; the master will be updated"
+  CONFLICT           "CONFLICT: both changed. Settle it: vault resolve <copy> --keep master|project"
+)
+
+fhash() { shasum -a 256 < "$1" 2>/dev/null | cut -c1-64 }
+
+in_secrets() { [[ -n $SREL && ( $1 == "$SREL" || $1 == "$SREL/"* ) ]] }
+
+# One "master -> copy" line into its two parts; prints "master<TAB>copy".
+parse_pair() {
+  local line=$1 m c
+  line="${line##[[:space:]]#}"; line="${line%%[[:space:]]#}"
+  [[ -z $line || $line == \#* ]] && return 1
+  [[ $line == *' -> '* ]] || return 2
+  m="${line%% -> *}"; c="${line#* -> }"
+  m="${m%%[[:space:]]#}"; c="${c##[[:space:]]#}"
+  m="${m#$SECRETS/}"; c="${c#$ROOT/}"
+  [[ -n $m && -n $c && $m != /* && $c != /* && /$m/ != */../* && /$c/ != */../* ]] || return 2
+  print -r -- "$m"$'\t'"$c"
+}
+
+read_pairs() {
+  # Names used before 1.3.0 (links.txt, links.tsv): renamed once, content unchanged.
+  [[ -f "$SECRETS/links.txt" && ! -e $PAIRS ]] && mv "$SECRETS/links.txt" "$PAIRS"
+  [[ -f "$STATE/links.tsv" && ! -e $LSTATE_FILE ]] && mv "$STATE/links.tsv" "$LSTATE_FILE"
+  LMASTER=()
+  [[ -f $PAIRS ]] || return 0
+  local line p m c; local -i n=0
+  while IFS= read -r line || [[ -n $line ]]; do
+    (( n++ ))
+    p=$(parse_pair "$line"); case $? in 1) continue ;; 2) warn "pairs.txt line $n is not \"master -> copy\": $line"; continue ;; esac
+    m="${p%%$'\t'*}"; c="${p#*$'\t'}"
+    if in_secrets "$c"; then warn "pairs.txt line $n: the copy must be outside the secrets folder: $c"; continue; fi
+    if [[ -n ${LMASTER[$c]+x} && ${LMASTER[$c]} != "$m" ]]; then
+      warn "pairs.txt line $n: $c already has a master (${LMASTER[$c]}); this line is ignored"; continue
+    fi
+    LMASTER[$c]=$m
+  done < "$PAIRS"
+}
+
+read_lstate() {
+  LHASH=()
+  [[ -f $LSTATE_FILE ]] || return 0
+  local c m h
+  while IFS=$'\t' read -r c m h; do
+    [[ -n $c && ${LMASTER[$c]} == "$m" ]] && LHASH[$c]=$h
+  done < "$LSTATE_FILE"
+}
+
+write_lstate() {
+  mkdir -p "$STATE"
+  local c tmp="$LSTATE_FILE.tmp.$$"
+  { for c in ${(ok)LHASH}; do
+      [[ -n ${LMASTER[$c]+x} ]] && print -r -- "$c"$'\t'"${LMASTER[$c]}"$'\t'"${LHASH[$c]}"
+    done } > "$tmp" && mv -f "$tmp" "$LSTATE_FILE"
+}
+
+add_pair_line() {   # $1 master, $2 copy
+  if [[ ! -f $PAIRS ]]; then
+    mkdir -p "$SECRETS" || return 1
+    cat > "$PAIRS" <<'EOF'
+# Project Vault pairs: the master copy (a path inside this folder) of a file
+# your projects use, and where its copy goes (a path inside your projects folder).
+# Project Vault keeps each pair identical, both ways. Edit either one.
+#   vault check       shows every pair and anything that needs a look
+#   vault adopt <p>   copies a project's secrets in here and adds their lines
+#   vault unpair <c>  removes a line (both files stay)
+#
+# master (inside this folder)  ->  copy (inside your projects folder)
+EOF
+  fi
+  print -r -- "$1 -> $2" >> "$PAIRS"
+}
+
+remove_pair_line() {   # $1 copy; keeps every other line, comments included
+  [[ -f $PAIRS ]] || return 0
+  local line p tmp="$PAIRS.tmp.$$"
+  { while IFS= read -r line || [[ -n $line ]]; do
+      p=$(parse_pair "$line") && [[ ${p#*$'\t'} == "$1" ]] && continue
+      print -r -- "$line"
+    done < "$PAIRS" } > "$tmp" && mv -f "$tmp" "$PAIRS"
+}
+
+# Save a file in history/ before it is overwritten, unless the vault already
+# has that exact content as the file's current copy.  $1 file, $2 its path relative to ROOT
+save_before() {
+  [[ -f $1 ]] || return 0
+  [[ -f "$CUR/$2" ]] && cmp -s "$1" "$CUR/$2" && return 0
+  local keep="$HIST/$2.before-sync_$(date +%Y-%m-%d_%H%M%S)" i=1
+  while [[ -e $keep ]]; do keep="${keep%-[0-9]#}-$(( i++ ))"; done
+  mkdir -p "${keep:h}" && cp -p "$1" "$keep" || { warn "could not save $2 before overwriting it; it was left as it is"; return 1 }
+  logline "SAVED    $2  (before sync overwrote it: history/${keep#$HIST/})"
+}
+
+# Write $1 over $2 through a temporary file in the same folder; an existing
+# file keeps its permissions. $3 = 1 when $2 is in a project (normal permissions).
+put_file() {
+  local src=$1 dest=$2 tmp="${2:h}/.${2:t}.pv-tmp.$$" mode=""
+  [[ -d $dest ]] && { warn "$dest is a folder; nothing written"; return 1 }
+  [[ -e $dest ]] && mode=$(stat -f %Lp "$dest")
+  if (( $3 )); then ( umask 022; mkdir -p "${dest:h}" ) || return 1
+  else mkdir -p "${dest:h}" || return 1; fi
+  cp -p "$src" "$tmp" || { rm -f "$tmp"; return 1 }
+  [[ -n $mode ]] && chmod "$mode" "$tmp"
+  mv -f "$tmp" "$dest" || { rm -f "$tmp"; return 1 }
+}
+
+# Find each pair's state (LSTATUS) and, unless $1 = 1, bring the pair in sync.
+sync_pairs() {
+  local dry=${1:-0}
+  LSTATUS=()
+  read_pairs; read_lstate
+  (( ${#LMASTER} )) || return 0
+  if [[ -z $SREL ]]; then warn "the secrets folder ($SECRETS) must be inside $ROOT; pairs are not synced"; return 1; fi
+  local c m mf cf hm hc last st
+  for c in ${(ok)LMASTER}; do
+    m=${LMASTER[$c]}; mf="$SECRETS/$m"; cf="$ROOT/$c"; last=${LHASH[$c]}
+    hm=""; hc=""
+    [[ -f $mf ]] && hm=$(fhash "$mf"); [[ -f $cf ]] && hc=$(fhash "$cf")
+    if   [[ -z $hm && -z $hc ]]; then st="both missing"
+    elif [[ -z $hc ]]; then [[ -d ${cf:h} ]] && st="copy out" || st="project not here"
+    elif [[ -z $hm ]]; then st="master back"
+    elif [[ $hm == "$hc" ]]; then st="in sync"
+    elif [[ -n $last && $last == "$hc" ]]; then st="master changed"
+    elif [[ -n $last && $last == "$hm" ]]; then st="copy changed"
+    else st=CONFLICT; fi
+    LSTATUS[$c]=$st
+    (( dry )) && continue
+    case $st in
+      "in sync") LHASH[$c]=$hm ;;
+      "copy out"|"master changed")
+        if save_before "$cf" "$c" && put_file "$mf" "$cf" 1; then
+          LHASH[$c]=$hm; LSTATUS[$c]="in sync"
+          logline "PAIRED   $SREL/$m  ->  $c"; say "updated  $c  (from $SREL/$m)"
+        else warn "could not update $c from $SREL/$m"; fi ;;
+      "copy changed"|"master back")
+        if save_before "$mf" "$SREL/$m" && put_file "$cf" "$mf" 0; then
+          LHASH[$c]=$hc; LSTATUS[$c]="in sync"
+          logline "PAIRED   $c  ->  $SREL/$m"; say "updated  $SREL/$m  (from $c)"
+        else warn "could not update $SREL/$m from $c"; fi ;;
+      CONFLICT)
+        warn "conflict: $c and $SREL/$m both changed; nothing was written. Settle it with: vault resolve $c --keep master|project" ;;
+    esac
+  done
+  (( dry )) || write_lstate
+}
+
+# Files in the secrets folder that a project file may be a copy of, by content:
+# SHAS[sha256] = path inside SECRETS. Per-project masters (projects/), server
+# snapshots (servers/env/) and old exports (backups/) are left out on purpose:
+# two files that are equal today are not the same secret.
+typeset -A SHAS
+index_secrets() {
+  SHAS=()
+  local f r h
+  for f in "$SECRETS"/**/^.DS_Store(.DN); do
+    r="${f#$SECRETS/}"
+    [[ $r == (projects|servers/env|backups|.vault)/* || $r == (pairs.txt|links.txt|README.md) ]] && continue
+    h=$(fhash "$f"); [[ -n ${SHAS[$h]+x} ]] || SHAS[$h]=$r
+  done
+}
+
+cmd_check() {
+  local all=0; [[ $1 == --all ]] && all=1
+  print -r -- "Secrets folder:  $SECRETS"
+  [[ -d $SECRETS ]] || { warn "the secrets folder does not exist yet: $SECRETS"; return 1 }
+  [[ -n $SREL ]] || warn "the secrets folder is outside $ROOT, so it is not backed up and pairs are not synced"
+  sync_pairs 1
+  local c st; local -i ok=0 conflicts=0
+  print
+  print -r -- "== Paired files (${#LMASTER}) =="
+  if (( ! ${#LMASTER} )); then
+    print -r -- "None yet. Add a project's files with: vault adopt <project> --dry-run"
+  fi
+  for c in ${(ok)LSTATUS}; do
+    st=${LSTATUS[$c]}
+    [[ $st == CONFLICT ]] && (( conflicts++ ))
+    if [[ $st == "in sync" ]]; then (( ok++ )); (( all )) && print -r -- "  in sync    $c  =  $SREL/${LMASTER[$c]}"; continue; fi
+    print -r -- "  ${(r:10:)${st%% *}} $c  <->  $SREL/${LMASTER[$c]}"
+    print -r -- "             ${STATUS_TEXT[$st]}"
+  done
+  if (( ${#LMASTER} )); then
+    if (( conflicts )); then print -r -- "  $ok in sync, $conflicts CONFLICTS"; else print -r -- "  $ok of ${#LMASTER} in sync"; fi
+  fi
+
+  discover; index_secrets
+  local rel h; local -a dup keys rest; typeset -A perproj
+  for rel in ${(ok)FOUND}; do
+    in_secrets "$rel" && continue
+    [[ -n ${LMASTER[$rel]+x} ]] && continue
+    h=$(fhash "$ROOT/$rel")
+    if [[ -n ${SHAS[$h]+x} ]]; then dup+=( "$rel  =  $SREL/${SHAS[$h]}" ); continue; fi
+    [[ $rel == *.(jks|keystore|p12|p8) ]] && keys+=( "$rel" )
+    rest+=( "$rel" ); (( perproj[${FOUND[$rel]}]++ ))
+  done
+  print
+  print -r -- "== Already in $SREL with the same content, but not paired (${#dup}) =="
+  (( ${#dup} )) && print -rl -- "  "${^dup}
+  (( ${#dup} )) && print -r -- "  vault adopt <file> pairs each one with that master; nothing is copied or changed"
+  print
+  print -r -- "== Signing keys that live only in a project (${#keys}) =="
+  (( ${#keys} )) && print -rl -- "  "${^keys}
+  print
+  print -r -- "== Project files not in $SREL yet (${#rest} in ${#perproj} projects) =="
+  if (( all )); then (( ${#rest} )) && print -rl -- "  "${^rest}
+  else
+    local pr; for pr in ${(ok)perproj}; do print -r -- "  ${(l:3:)perproj[$pr]}  $pr"; done
+    (( ${#rest} )) && print -r -- "  (vault check --all lists every file)"
+  fi
+  (( ${#rest} + ${#dup} )) && print -r -- "  Next: vault adopt <project> --dry-run  shows what would go where"
+
+  local idx="$SECRETS/servers/env/INDEX.yaml"
+  if [[ -f $idx ]]; then
+    local line mirror s q="'"; local -i insync=0; local -a look
+    while IFS= read -r line; do
+      case $line in
+        *"mirror: "*) mirror="${${line#*mirror: }//\'/}" ;;
+        *"status: "*)
+          s="${${line#*status: }#$q}"; s="${s%$q}"; s="${s//$q$q/$q}"
+          if [[ $s == "IN SYNC"* || $s == "dev/production settings only"* ]]; then (( insync++ ))
+          else look+=( "$mirror: ${s[1,110]}${s[111]:+...}" ); fi ;;
+      esac
+    done < "$idx"
+    print
+    print -r -- "== Server .env snapshots ($SREL/servers/env, from INDEX.yaml) =="
+    print -r -- "  $insync match your local copy; ${#look} need a look"
+    (( ${#look} )) && print -rl -- "  "${^look}
+  fi
+  return 0
+}
+
+# vault adopt <project or file> [--to <master>] [--dry-run]
+cmd_adopt() {
+  local target="" to="" dry=0
+  while (( $# )); do
+    case $1 in
+      --to)      shift; to="${1#$SECRETS/}" ;;
+      --dry-run|-n) dry=1 ;;
+      *)         target=$1 ;;
+    esac
+    shift
+  done
+  [[ -n $target ]] || { warn "usage: vault adopt <project-or-file> [--to <path inside $SECRETS>] [--dry-run]"; return 2 }
+  [[ -n $SREL ]] || { warn "the secrets folder ($SECRETS) must be inside $ROOT"; return 1 }
+  local rel; rel=$(resolve_target "$target") || return 1
+  in_secrets "$rel" && { warn "$rel is already inside the secrets folder"; return 1 }
+  discover; read_pairs; read_lstate
+  local r; local -a files
+  for r in ${(ok)FOUND}; do
+    [[ $r == "$rel" || $r == "$rel/"* ]] || continue
+    in_secrets "$r" && continue
+    [[ -n ${LMASTER[$r]+x} ]] && { (( QUIET )) || print -r -- "paired    $r  (already, to $SREL/${LMASTER[$r]})"; continue }
+    files+=( "$r" )
+  done
+  # A file named by hand is adopted even when it is not a usual secret name.
+  if (( ! ${#files} )) && [[ -f "$ROOT/$rel" && -z ${LMASTER[$rel]+x} ]]; then files=( "$rel" ); fi
+  (( ${#files} )) || { print -r -- "Nothing to adopt in $rel."; return 0 }
+  if [[ -n $to ]] && (( ${#files} > 1 )); then warn "--to works with one file; $rel has ${#files}"; return 2; fi
+  [[ -z $to ]] && index_secrets
+
+  local h m mf base hf hn dest; local -i adopted=0 linked=0 skipped=0
+  for r in $files; do
+    h=$(fhash "$ROOT/$r")
+    if [[ -n $to ]]; then m=$to
+    elif [[ -n ${SHAS[$h]+x} ]]; then m=${SHAS[$h]}
+    else m="projects/$r"; fi
+    mf="$SECRETS/$m"
+    if [[ -e $mf ]]; then
+      if ! cmp -s "$ROOT/$r" "$mf"; then
+        print -r -- "skipped   $r  ($SREL/$m exists with different content; choose with: vault pair $m $r --keep master|project)"
+        (( skipped++ )); continue
+      fi
+      if (( dry )); then print -r -- "would pair  $r  =  $SREL/$m  (same content, nothing copied)"; (( linked++ )); continue; fi
+      add_pair_line "$m" "$r" || { warn "could not write $PAIRS"; return 1 }
+      LMASTER[$r]=$m; LHASH[$r]=$h; write_lstate
+      logline "ADOPTED  $r  paired with existing $SREL/$m"
+      print -r -- "paired    $r  =  $SREL/$m"
+      (( linked++ )); continue
+    fi
+    if (( dry )); then print -r -- "would copy  $r  ->  $SREL/$m  (new master; the project file is not changed)"; (( adopted++ )); continue; fi
+    put_file "$ROOT/$r" "$mf" 0 && cmp -s "$ROOT/$r" "$mf" || { warn "could not copy $r into $SREL; skipped"; (( skipped++ )); continue }
+    add_pair_line "$m" "$r" || { warn "could not write $PAIRS"; return 1 }
+    LMASTER[$r]=$m; LHASH[$r]=$h; write_lstate
+    # The master starts with the file's version history (copied; the old one stays).
+    base="${r:t}"
+    for hf in "$HIST/${r:h}"/${(b)base}.*(DN); do
+      hn="${hf:t}"
+      dest="$HIST/$SREL/${m:h}/${m:t}${hn#$base}"
+      [[ -e $dest ]] || { mkdir -p "${dest:h}" && cp -p "$hf" "$dest" }
+    done
+    logline "ADOPTED  $r  -> new master $SREL/$m"
+    print -r -- "adopted   $r  ->  $SREL/$m"
+    (( adopted++ ))
+  done
+  (( dry )) || write_lstate
+  print
+  if (( dry )); then
+    print -r -- "Dry run: $adopted would get a new master, $linked would pair with an existing one, $skipped skipped. Nothing was changed."
+  else
+    print -r -- "$adopted adopted, $linked paired with an existing master, $skipped skipped. Project files were not changed."
+  fi
+}
+
+# vault pair <master> <copy> [--keep master|project]
+cmd_pair() {
+  local -a pos; local keep=""
+  while (( $# )); do
+    case $1 in --keep) shift; keep=$1 ;; *) pos+=( "$1" ) ;; esac
+    shift
+  done
+  (( ${#pos} == 2 )) || { warn "usage: vault pair <master inside $SECRETS> <copy in a project> [--keep master|project]"; return 2 }
+  [[ -z $keep || $keep == (master|project) ]] || { warn "--keep is master or project"; return 2 }
+  [[ -n $SREL ]] || { warn "the secrets folder ($SECRETS) must be inside $ROOT"; return 1 }
+  local m="${pos[1]#$SECRETS/}" c; m="${m#$SREL/}"
+  c=$(resolve_target "${pos[2]}") || return 1
+  in_secrets "$c" && { warn "the copy must be outside the secrets folder: $c"; return 2 }
+  parse_pair "$m -> $c" >/dev/null || { warn "not a usable pair: $m -> $c"; return 2 }
+  read_pairs; read_lstate
+  [[ -n ${LMASTER[$c]+x} ]] && { warn "$c is already paired with $SREL/${LMASTER[$c]}; first: vault unpair $c"; return 1 }
+  local mf="$SECRETS/$m" cf="$ROOT/$c"
+  if [[ ! -f $mf && ! -f $cf ]]; then warn "neither $SREL/$m nor $c exists"; return 1; fi
+  if [[ -f $mf && -f $cf ]] && ! cmp -s "$mf" "$cf"; then
+    case $keep in
+      master)  save_before "$cf" "$c" && put_file "$mf" "$cf" 1 || return 1 ;;
+      project) save_before "$mf" "$SREL/$m" && put_file "$cf" "$mf" 0 || return 1 ;;
+      *) warn "$SREL/$m and $c differ; say which one to keep: --keep master or --keep project (the other is saved in history)"; return 1 ;;
+    esac
+  elif [[ ! -f $cf ]]; then
+    [[ -d ${cf:h} ]] || { warn "folder not found: ${c:h}"; return 1 }
+    put_file "$mf" "$cf" 1 || return 1
+  elif [[ ! -f $mf ]]; then
+    put_file "$cf" "$mf" 0 || return 1
+  fi
+  add_pair_line "$m" "$c" || return 1
+  LMASTER[$c]=$m; LHASH[$c]=$(fhash "$mf")
+  write_lstate
+  logline "PAIR     $SREL/$m  <->  $c"
+  print -r -- "paired    $c  =  $SREL/$m"
+}
+
+cmd_unpair() {
+  [[ -n $1 ]] || { warn "usage: vault unpair <copy in a project>"; return 2 }
+  local c; c=$(resolve_target "$1") || return 1
+  read_pairs; read_lstate
+  [[ -n ${LMASTER[$c]+x} ]] || { warn "$c is not paired"; return 1 }
+  local m=${LMASTER[$c]}
+  remove_pair_line "$c" || { warn "could not write $PAIRS"; return 1 }
+  unset "LMASTER[$c]" "LHASH[$c]"
+  write_lstate
+  logline "UNPAIR   $SREL/$m  <->  $c"
+  print -r -- "unpaired  $c  (it and $SREL/$m are kept as they are, and no longer synced)"
+}
+
+cmd_resolve() {
+  local c="" keep=""
+  while (( $# )); do
+    case $1 in --keep) shift; keep=$1 ;; *) c=$1 ;; esac
+    shift
+  done
+  [[ -n $c && $keep == (master|project) ]] || { warn "usage: vault resolve <copy> --keep master|project"; return 2 }
+  c=$(resolve_target "$c") || return 1
+  read_pairs; read_lstate
+  [[ -n ${LMASTER[$c]+x} ]] || { warn "$c is not paired"; return 1 }
+  local m=${LMASTER[$c]}; local mf="$SECRETS/$m" cf="$ROOT/$c"
+  if [[ $keep == master ]]; then
+    [[ -f $mf ]] || { warn "$SREL/$m does not exist"; return 1 }
+    save_before "$cf" "$c" && put_file "$mf" "$cf" 1 || return 1
+  else
+    [[ -f $cf ]] || { warn "$c does not exist"; return 1 }
+    save_before "$mf" "$SREL/$m" && put_file "$cf" "$mf" 0 || return 1
+  fi
+  LHASH[$c]=$(fhash "$mf"); write_lstate
+  logline "RESOLVED $c  kept the $keep's content"
+  print -r -- "resolved  $c  =  $SREL/$m  (kept the $keep's content; the other is in history/)"
+}
+
 # Back up new and changed files. With $1 = 1, only report (vault status).
 cmd_sync() {
   local dry=${1:-0}
@@ -190,6 +591,14 @@ cmd_sync() {
     return 1
   fi
   mkdir -p "$CUR" "$HIST" "$STATE" "$LOGDIR" && chmod 700 "$VAULT"
+  # Masters and their project copies first, so the backup below sees the result.
+  sync_pairs $dry
+  if (( dry )); then
+    local lc
+    for lc in ${(ok)LSTATUS}; do
+      [[ ${LSTATUS[$lc]} == "in sync" ]] || print -r -- "PAIR      $lc: ${STATUS_TEXT[${LSTATUS[$lc]}]}"
+    done
+  fi
   discover
   local -a cur_files; cur_files=( "$CUR"/**/^.DS_Store(.DN) )
   if (( ${#FOUND} == 0 && ${#cur_files} > 0 )); then
@@ -674,7 +1083,7 @@ write_index() {
       print -r -- "|---|---|---|---|"
       for f in ${(f)byproj[$pr]}; do
         [[ -n $f ]] || continue
-        print -r -- "| \`${f#$pr/}\` | v$(current_version "$f") | $(stat -f '%Sm' -t '%Y-%m-%d %H:%M' "$CUR/$f") | ${srcstat[$f]} |"
+        print -r -- "| \`${f#$pr/}\` | v$(current_version "$f") | $(stat -f '%Sm' -t '%Y-%m-%d %H:%M' "$CUR/$f") | ${srcstat[$f]}${LMASTER[$f]:+, copy of \`$SREL/${LMASTER[$f]}\`} |"
       done
     done
   } > "$INDEX_MD"
@@ -753,6 +1162,11 @@ cmd_history() {
   for f in "$HIST/${rel:h}"/${(b)base}.pre-restore_*(N); do
     print -r -- "  saved before a restore: history/${f#$HIST/}"
   done
+  for f in "$HIST/${rel:h}"/${(b)base}.before-sync_*(N); do
+    print -r -- "  saved before a pair sync overwrote it: history/${f#$HIST/}"
+  done
+  read_pairs
+  [[ -n ${LMASTER[$rel]+x} ]] && print -r -- "  this is a copy of $SREL/${LMASTER[$rel]} (its master; see: vault history $SREL/${LMASTER[$rel]})"
 }
 
 cmd_diff() {
@@ -1035,6 +1449,14 @@ Vault folder:    $VAULT
   vault history <path>        list the versions of a file, or the files of a project
   vault diff <file> [A] [B]   show what changed between two versions (default: previous vs current)
   vault open                  open the vault in Finder
+
+Secrets folder: $SECRETS  (the master copy of each secret; see pairs.txt in it)
+  vault check [--all]         read-only report: paired files, conflicts, what is not in the secrets folder yet
+  vault adopt <path> [--dry-run]  copy a project's secret files into the secrets folder and pair them
+        --to <master>         pair one file with this path inside the secrets folder
+  vault pair <master> <copy> [--keep master|project]   pair one master with a project file
+  vault unpair <copy>         stop syncing a pair (both files are kept)
+  vault resolve <copy> --keep master|project           settle a conflict (the other side goes to history)
   vault ui                    open the Project Vault window in your browser
 
   vault offsite setup         keep encrypted copies in iCloud Drive or another cloud folder
@@ -1106,6 +1528,21 @@ case ${1:-help} in
       trap 'rm -rf "$LOCK"' EXIT
     fi
     cmd_usb "$@" ;;
+  check)   shift; cmd_check "$@" ;;
+  adopt|pair|unpair|resolve|link|unlink)
+    cmd=$1; shift
+    [[ $cmd == link ]] && cmd=pair; [[ $cmd == unlink ]] && cmd=unpair   # names before 1.3.0
+    dry=0; (( ${@[(Ie)--dry-run]} || ${@[(Ie)-n]} )) && dry=1
+    if (( ! dry )); then   # a dry run writes nothing, so it needs no lock
+      take_lock || exit 1
+      trap 'rm -rf "$LOCK"' EXIT
+    fi
+    cmd_$cmd "$@"; rc=$?
+    # Back up the new masters right away (not after a dry run).
+    if (( rc == 0 && ! dry )) && [[ $cmd != unpair ]]; then
+      QUIET=1; cmd_sync 0 >/dev/null 2>&1
+    fi
+    exit $rc ;;
   service) cmd_service ;;
   password) cmd_password ;;
   recover)

@@ -76,6 +76,61 @@ mkdir -p "$VA/.state/sync.lock" && echo 99999 > "$VA/.state/sync.lock/pid"
 vault sync -q >/dev/null
 check "a stale lock from a stopped run is cleared" test ! -d "$VA/.state/sync.lock"
 
+# ---------- secrets folder: master copies and synced project copies ----------
+S="$P/_Secrets"; SP="$S/projects/acme/shop-app"; A="$P/acme/shop-app"
+mkdir -p "$S/android-signing/shop"
+cp "$A/android/key.properties" "$S/android-signing/shop/keystore.properties"
+echo 'shared=1' > "$S/android-signing/shop/notes.yaml"
+count_files() { find "$P" -type f ! -name .DS_Store | wc -l | tr -d ' ' }
+check "check sees key.properties already in _Secrets" zsh -c "zsh '$V' check | grep -q 'acme/shop-app/android/key.properties  =  _Secrets/android-signing/shop/keystore.properties'"
+check "check lists the keystore outside _Secrets" zsh -c "zsh '$V' check | grep -A2 'Signing keys' | grep -q 'upload.jks'"
+before=$(count_files)
+vault adopt acme/shop-app --dry-run >/dev/null
+check "adopt --dry-run changes nothing"           test ! -e "$S/pairs.txt" -a "$(count_files)" -eq "$before"
+vault adopt acme/shop-app >/dev/null
+check "adopt makes a new master for .env"         cmp -s "$A/.env" "$SP/.env"
+check "adopt makes a new master for the keystore" cmp -s "$A/android/app/upload.jks" "$SP/android/app/upload.jks"
+check "an identical file pairs with the existing master" grep -qx 'android-signing/shop/keystore.properties -> acme/shop-app/android/key.properties' "$S/pairs.txt"
+check "no second master for the paired file"      test ! -e "$SP/android/key.properties"
+check "the master gets the file's old versions"   zsh -c "ls -A '$VA/history/_Secrets/projects/acme/shop-app/' | grep -q '^\.env\.v1_'"
+check "the project's own history is kept"         zsh -c "ls -A '$VA/history/acme/shop-app/' | grep -q '^\.env\.v1_'"
+check "masters are backed up right away"          test -f "$VA/current/_Secrets/projects/acme/shop-app/.env"
+check "check shows every pair in sync"            zsh -c "zsh '$V' check | grep -q '3 of 3 in sync'"
+
+echo 'API_KEY=from-project' > "$A/.env"; vault sync -q >/dev/null
+check "a project edit updates the master"         grep -qx 'API_KEY=from-project' "$SP/.env"
+sleep 1; echo 'API_KEY=from-master' > "$SP/.env"; vault sync -q >/dev/null
+check "a master edit updates the project copy"    grep -qx 'API_KEY=from-master' "$A/.env"
+echo 'storePassword=y' > "$S/android-signing/shop/keystore.properties"; vault sync -q >/dev/null
+check "a shared master updates its project copy"  grep -qx 'storePassword=y' "$A/android/key.properties"
+
+echo 'API_KEY=project-side' > "$A/.env"; echo 'API_KEY=master-side' > "$SP/.env"
+vault sync -q >/dev/null 2>&1
+check "a conflict leaves the project copy alone"  grep -qx 'API_KEY=project-side' "$A/.env"
+check "a conflict leaves the master alone"        grep -qx 'API_KEY=master-side' "$SP/.env"
+check "check reports the conflict"                zsh -c "zsh '$V' check | grep -q CONFLICT"
+vault resolve acme/shop-app/.env --keep master >/dev/null
+check "resolve --keep master writes the project"  grep -qx 'API_KEY=master-side' "$A/.env"
+check "the losing side is kept in the vault"      zsh -c "grep -rqx 'API_KEY=project-side' '$VA/current' '$VA/history'"
+
+rm "$A/.env"; vault sync -q >/dev/null
+check "a deleted project copy comes back"         grep -qx 'API_KEY=master-side' "$A/.env"
+rm "$SP/.env"; vault sync -q >/dev/null
+check "a deleted master comes back from the copy" grep -qx 'API_KEY=master-side' "$SP/.env"
+
+cp "$A/.env" "$A/.env.local"; echo 'OTHER=1' > "$S/android-signing/shop/other.env"
+vault pair android-signing/shop/other.env acme/shop-app/.env.local >/dev/null 2>&1
+check "pair refuses differing files without --keep" zsh -c "! grep -q 'acme/shop-app/.env.local' '$S/pairs.txt'"
+vault pair android-signing/shop/other.env acme/shop-app/.env.local --keep master >/dev/null
+check "pair --keep master writes the project file" grep -qx 'OTHER=1' "$A/.env.local"
+vault unpair acme/shop-app/.env.local >/dev/null
+check "unpair removes only the pair"              zsh -c "! grep -q '.env.local' '$S/pairs.txt' && test -f '$A/.env.local' -a -f '$S/android-signing/shop/other.env'"
+check "comments in pairs.txt are kept"            grep -q '^# master' "$S/pairs.txt"
+mv "$S/pairs.txt" "$S/links.txt"; mv "$VA/.state/pairs.tsv" "$VA/.state/links.tsv"
+check "an old links.txt is renamed and still works" zsh -c "zsh '$V' check | grep -q '3 of 3 in sync' && test -f '$S/pairs.txt' -a ! -e '$S/links.txt'"
+check "vault link still works as the old name of pair" zsh -c "zsh '$V' link 2>&1 | grep -q 'usage: vault pair'"
+check "no secret was ever deleted"                test "$(count_files)" -ge "$before"
+
 # Encrypted copy, with a throwaway keychain and password.
 TP=$(openssl rand -hex 16)
 security create-keychain -p "$TP" "$KC" && security unlock-keychain -p "$TP" "$KC" \

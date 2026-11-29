@@ -849,10 +849,55 @@ def api_secrets_server(q):
             "local": local_rel, "localExists": loc is not None}
 
 
+# ---------- editor: change a project file or a master in place ----------
+
+MAX_EDIT = 256 * 1024
+
+
+def editable(rel):
+    """The real file for a path the editor may open: one the vault backs up, or
+    one side of a pair. Never the vault itself, never outside the projects folder."""
+    rel = clean_rel(rel)
+    if not rel:
+        raise ApiError(400, "No file given.")
+    full = inside(ROOT, rel)
+    if full == VAULT or full.startswith(VAULT + os.sep):
+        raise ApiError(403, "Files inside the vault cannot be edited.")
+    if not os.path.isfile(full) or os.path.islink(full):
+        raise ApiError(404, "%s does not exist (any more)." % rel)
+    if not (os.path.isfile(os.path.join(CUR, rel)) or rel in pair_roles()):
+        raise ApiError(403, "Only files Project Vault backs up can be edited here.")
+    if os.path.getsize(full) > MAX_EDIT:
+        raise ApiError(400, "Too big to edit here (over 256 KB).")
+    if not is_text(full):
+        raise ApiError(400, "This is a binary file (for example a keystore); it cannot be edited as text.")
+    return rel, full
+
+
+def edit_kind(name):
+    if matches(name, KV_NAMES):
+        return "kv"
+    if name.endswith((".json", ".jsonc")):
+        return "json"
+    if name.endswith((".yaml", ".yml")):
+        return "yaml"
+    return "plain"
+
+
+def api_edit_load(q):
+    rel, full = editable(q_get(q, "path", ""))
+    with open(full, "rb") as f:
+        raw = f.read()
+    return {"path": rel, "name": os.path.basename(rel), "full": full, "text": raw.decode("utf-8").replace("\r\n", "\n"),
+            "crlf": b"\r\n" in raw, "sha": sha256(full), "kind": edit_kind(os.path.basename(rel)),
+            "pair": pair_info(rel), "inSecrets": bool(secrets_rel()) and rel.startswith(secrets_rel() + "/")}
+
+
 GET_ROUTES = {
     "/api/summary": api_summary, "/api/project": api_project, "/api/file": api_file,
     "/api/preview": api_preview, "/api/diff": api_diff, "/api/browse": api_browse,
     "/api/candidates": api_candidates, "/api/extras": api_extras, "/api/ping": api_ping,
+    "/api/edit/load": api_edit_load,
     "/api/secrets": api_secrets, "/api/secrets/pair": api_secrets_pair, "/api/secrets/server": api_secrets_server,
 }
 
@@ -1286,6 +1331,40 @@ def paired_copy(body):
     return copy
 
 
+def api_edit_save(body):
+    rel, full = editable(body.get("path", ""))
+    text = body.get("text")
+    if not isinstance(text, str):
+        raise ApiError(400, "No content.")
+    if sha256(full) != body.get("sha"):
+        raise ApiError(409, "%s changed on disk after you opened it (in another app, or by a sync). "
+                            "Copy your changes, reopen the file, and apply them again." % os.path.basename(rel))
+    if body.get("crlf"):
+        text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    data = text.encode("utf-8")
+    if len(data) > MAX_EDIT:
+        raise ApiError(400, "Too big to save here (over 256 KB).")
+    os.makedirs(STATE, exist_ok=True)
+    tmp = os.path.join(STATE, "edit-%s.tmp" % secrets.token_hex(8))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        for _ in range(8):   # wait for a running background sync
+            r = run_script(["_write", rel, tmp])
+            if "another sync is running" not in r["output"]:
+                break
+            time.sleep(4)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    r["sha"] = sha256(full)
+    r["pair"] = pair_info(rel)
+    return r
+
+
 def api_forget(body):
     rel = clean_rel(body.get("path", ""))
     if not rel or not os.path.exists(inside(CUR, rel)):
@@ -1332,6 +1411,7 @@ def api_secrets_open(body):
 
 
 POST_ROUTES = {
+    "/api/edit/save": api_edit_save,
     "/api/forget": api_forget,
     "/api/secrets/adopt": api_secrets_adopt, "/api/secrets/resolve": api_secrets_resolve,
     "/api/secrets/unpair": api_secrets_unpair, "/api/secrets/open": api_secrets_open,

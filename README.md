@@ -180,11 +180,18 @@ in your browser, but it is served only from your own Mac.
 <img src="docs/secrets.png" alt="The Secrets view: counters for pairs in sync, conflicts, files not in the secrets folder yet and server snapshots; a list of pairs grouped by project with each master under its project file; a selected .env pair in conflict, with its master and project copy side by side, buttons to keep either one, and the differences with the values hidden.">
 
 - **Files.** Every project's backed-up files: view, compare, download or restore
-  any version, or a whole project at once.
+  any version, or a whole project at once. Paired files show their master (or a
+  master its project copies), one click away.
+- **Edit.** Change a file in place: a text editor with line numbers, highlighting
+  and find, a **Settings** table for `KEY=value` files (values hidden until you
+  ask), and a **Changes** view before you save. Saving keeps the old content in
+  history, refuses to overwrite a file that changed on disk meanwhile, and updates
+  the other side of a pair at once.
 - **Secrets.** The [secrets folder](#one-secrets-folder-master-copies): every
   pair and its state, a conflict's two sides with **Keep the master** / **Keep
-  the project copy**, and **Adopt** for project secrets that have no master yet
-  (it shows where each file goes first).
+  the project copy**, **Adopt** for project secrets that have no master yet
+  (it shows where each file goes first), and each server `.env` snapshot
+  compared with your local file, setting by setting.
 - **Backups.** Automatic backup on or off, the password, the cloud folder and
   the USB drive (drives are never erased).
 - **Restore.** Every file missing from your projects in one list, and **Recover
@@ -467,7 +474,7 @@ Credential Manager instead; contributions are welcome.
 zsh tests/smoke.sh
 ```
 
-This runs `src/vault` against a throwaway folder: 81 checks covering backups,
+This runs `src/vault` against a throwaway folder: 84 checks covering backups,
 versions, restores, the secrets folder (pairs, conflicts, and that no file is
 ever deleted), both encrypted formats (including OpenSSL 3 as on Windows) and a
 USB copy on a disk image. It never touches your real vault, background job or

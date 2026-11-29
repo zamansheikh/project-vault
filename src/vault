@@ -10,7 +10,7 @@ umask 077
 # BSD tools first: the script relies on macOS stat/cp/diff flags.
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
-VERSION="1.4.3"
+VERSION="1.5.0"
 APP_DIR="${0:A:h}"
 # Written by install.sh: ROOT (the folder that holds your projects) and VAULT.
 CONFIG="${VAULT_CONFIG:-$HOME/Library/Application Support/ProjectVault/config}"
@@ -308,14 +308,15 @@ remove_pair_line() {   # $1 copy; keeps every other line, comments included
 }
 
 # Save a file in history/ before it is overwritten, unless the vault already
-# has that exact content as the file's current copy.  $1 file, $2 its path relative to ROOT
+# has that exact content as the file's current copy.  $1 file, $2 its path relative
+# to ROOT, $3 why (before-sync by default, or before-edit)
 save_before() {
   [[ -f $1 ]] || return 0
   [[ -f "$CUR/$2" ]] && cmp -s "$1" "$CUR/$2" && return 0
-  local keep="$HIST/$2.before-sync_$(date +%Y-%m-%d_%H%M%S)" i=1
+  local keep="$HIST/$2.${3:-before-sync}_$(date +%Y-%m-%d_%H%M%S)" i=1
   while [[ -e $keep ]]; do keep="${keep%-[0-9]#}-$(( i++ ))"; done
   mkdir -p "${keep:h}" && cp -p "$1" "$keep" || { warn "could not save $2 before overwriting it; it was left as it is"; return 1 }
-  logline "SAVED    $2  (before sync overwrote it: history/${keep#$HIST/})"
+  logline "SAVED    $2  (before ${${3:-before-sync}#before-} overwrote it: history/${keep#$HIST/})"
 }
 
 # Write $1 over $2 through a temporary file in the same folder; an existing
@@ -598,6 +599,21 @@ cmd_resolve() {
   LHASH[$c]=$(fhash "$mf"); write_lstate
   logline "RESOLVED $c  kept the $keep's content"
   print -r -- "resolved  $c  =  $SREL/$m  (kept the $keep's content; the other is in history/)"
+}
+
+# vault _write <path> <file>: save new content into a project file or a master
+# (used by the window's editor). The old content is kept in history/ first; the
+# sync that follows updates the other side of a pair and records the version.
+cmd_write() {
+  local rel=$1 src=$2
+  rel="${rel#$ROOT/}"
+  [[ -n $rel && -f "$ROOT/$rel" && -f $src ]] || { warn "nothing to save: $rel"; return 1 }
+  if cmp -s "$src" "$ROOT/$rel"; then print -r -- "unchanged $rel"; return 0; fi
+  save_before "$ROOT/$rel" "$rel" before-edit || return 1
+  local proj=1; in_secrets "$rel" && proj=0
+  put_file "$src" "$ROOT/$rel" $proj || { warn "could not write $rel"; return 1 }
+  logline "EDITED   $rel  (in the Project Vault window)"
+  print -r -- "saved     $rel"
 }
 
 # vault forget <path>: take a file whose project copy is gone out of the vault's
@@ -1224,6 +1240,9 @@ cmd_history() {
   for f in "$HIST/${rel:h}"/${(b)base}.before-sync_*(N); do
     print -r -- "  saved before a pair sync overwrote it: history/${f#$HIST/}"
   done
+  for f in "$HIST/${rel:h}"/${(b)base}.before-edit_*(N); do
+    print -r -- "  saved before an edit in the window: history/${f#$HIST/}"
+  done
   read_pairs
   [[ -n ${LMASTER[$rel]+x} ]] && print -r -- "  this is a copy of $SREL/${LMASTER[$rel]} (its master; see: vault history $SREL/${LMASTER[$rel]})"
 }
@@ -1591,6 +1610,13 @@ case ${1:-help} in
     fi
     cmd_usb "$@" ;;
   check)   shift; cmd_check "$@" ;;
+  _write)
+    shift
+    take_lock || exit 1
+    trap 'rm -rf "$LOCK"' EXIT
+    cmd_write "$@" || exit 1
+    cmd_sync 0 2>&1 | grep -v '^[0-9-]* [0-9:]*  added '
+    exit 0 ;;
   forget|unforget)
     cmd=$1; shift
     take_lock || exit 1

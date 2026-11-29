@@ -118,6 +118,14 @@ check "a deleted project copy comes back"         grep -qx 'API_KEY=master-side'
 rm "$SP/.env"; vault sync -q >/dev/null
 check "a deleted master comes back from the copy" grep -qx 'API_KEY=master-side' "$SP/.env"
 
+# The window's editor saves through vault _write.
+echo 'API_KEY=typed-but-not-synced' > "$A/.env"
+echo 'API_KEY=edited-in-window' > "$T/edit.tmp"
+vault _write acme/shop-app/.env "$T/edit.tmp" >/dev/null
+check "an edit is written to the project file"    grep -qx 'API_KEY=edited-in-window' "$A/.env"
+check "an edit to a copy updates its master"      grep -qx 'API_KEY=edited-in-window' "$SP/.env"
+check "the content before the edit is kept"       zsh -c "grep -rqx 'API_KEY=typed-but-not-synced' '$VA/history/acme/shop-app/'"
+
 cp "$A/.env" "$A/.env.local"; echo 'OTHER=1' > "$S/android-signing/shop/other.env"
 vault pair android-signing/shop/other.env acme/shop-app/.env.local >/dev/null 2>&1
 check "pair refuses differing files without --keep" zsh -c "! grep -q 'acme/shop-app/.env.local' '$S/pairs.txt'"

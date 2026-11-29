@@ -10,7 +10,7 @@ umask 077
 # BSD tools first: the script relies on macOS stat/cp/diff flags.
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
-VERSION="1.4.1"
+VERSION="1.4.2"
 APP_DIR="${0:A:h}"
 # Written by install.sh: ROOT (the folder that holds your projects) and VAULT.
 CONFIG="${VAULT_CONFIG:-$HOME/Library/Application Support/ProjectVault/config}"

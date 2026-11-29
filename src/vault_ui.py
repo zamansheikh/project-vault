@@ -375,12 +375,13 @@ def api_project(q):
     idx = load_index()
     filecmp.clear_cache()
     out = []
+    roles = pair_roles()
     for rel in project_files(name, idx):
         _vs, cur_v, _ = versions(rel)
         st = os.stat(os.path.join(CUR, rel))
         out.append({"path": rel, "name": short_name(rel, name), "version": cur_v,
                     "edited": fmt_time(st.st_mtime), "size": st.st_size,
-                    "status": file_status(rel, idx)})
+                    "status": file_status(rel, idx), "pair": roles.get(rel)})
     if not out:
         raise ApiError(404, "No project called %s in the vault" % name)
     real = name != ROOT_GROUP
@@ -403,6 +404,7 @@ def api_file(q):
         "version": cur_v, "versions": vs,
         "preRestore": [{"name": os.path.basename(p), "edited": fmt_time(os.path.getmtime(p))} for p in pre],
         "text": is_text(curp), "kv": matches(os.path.basename(rel), KV_NAMES),
+        "pair": pair_info(rel),
     }
 
 
@@ -692,6 +694,37 @@ def secrets_index():
             if h and h not in shas:
                 shas[h] = os.path.relpath(p, SECRETS)
     return shas
+
+
+def pair_roles():
+    """Path in the projects folder -> "copy" or "master", for every paired file."""
+    srel, roles = secrets_rel(), {}
+    if not srel:
+        return roles
+    for m, c in read_pairs():
+        roles[c] = "copy"
+        roles[srel + "/" + m] = "master"
+    return roles
+
+
+def pair_info(rel):
+    """How a file (path in the projects folder) is paired: its master, or its copies."""
+    srel = secrets_rel()
+    if not srel:
+        return None
+    pairs, state = read_pairs(), read_pair_state()
+    def st(m, c):
+        last = state.get(c, (None, None))
+        return pair_state(m, c, last[1] if last[0] == m else None)
+    for m, c in pairs:
+        if c == rel:
+            return {"role": "copy", "master": srel + "/" + m, "copy": c, "state": st(m, c)}
+    if rel.startswith(srel + "/"):
+        m = rel[len(srel) + 1:]
+        copies = [{"copy": c, "state": st(mm, c)} for mm, c in pairs if mm == m]
+        if copies:
+            return {"role": "master", "master": rel, "copies": copies}
+    return None
 
 
 def api_secrets(q):

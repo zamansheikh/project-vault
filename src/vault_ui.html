@@ -214,6 +214,14 @@ tr.grp .grp-row{display:flex;align-items:center;justify-content:space-between;ga
 .facts-tbl th{width:130px;text-align:left;color:var(--muted);font-weight:550;padding:7px 0;vertical-align:top;border-bottom:1px solid var(--border)}
 .facts-tbl td{padding:7px 0;border-bottom:1px solid var(--border);word-break:break-all}
 .btn.danger{color:var(--bad)} .btn.danger:hover{background:var(--bad-bg);border-color:transparent}
+.pairbox{margin-top:10px;border:1px solid var(--sel-border);background:var(--sel);border-radius:3px;padding:10px 12px}
+.pairbox p{margin:4px 0 8px;color:var(--muted);font-size:12.5px}
+.pb-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.pb-row{display:flex;align-items:center;gap:10px;padding:5px 0;border-top:1px solid var(--sel-border);font-size:12.5px;flex-wrap:wrap}
+.pb-row .mono{flex:1;min-width:0;word-break:break-all}
+.pb-k{color:var(--muted);width:48px;flex-shrink:0}
+.pb-foot{border-top:1px solid var(--sel-border);padding-top:6px}
+.pb-foot .link{padding-left:0}
 .plan{list-style:none;margin:0;padding:0;border:1px solid var(--border);border-radius:3px}
 .plan li{display:grid;grid-template-columns:88px 1fr;gap:10px;padding:9px 12px;border-bottom:1px solid var(--border);align-items:start}
 .plan li:last-child{border-bottom:0}
@@ -578,7 +586,7 @@ function renderFiles() {
   const p = S.projectData, term = S.search.trim().toLowerCase();
   const rows = p.files.map(f =>
     `<tr class="${S.file === f.path ? "sel" : ""} ${term && f.path.toLowerCase().includes(term) ? "hit" : ""}" data-path="${esc(f.path)}" tabindex="0">` +
-    `<td class="mono fname">${esc(f.name)}</td><td><span class="ver">v${f.version}</span></td>` +
+    `<td class="mono fname">${esc(f.name)}${f.pair ? ` <span class="badge ${f.pair === "master" ? "ok" : ""}" title="${f.pair === "master" ? "Master copy: projects use a synced copy of it" : "Synced with its master in the secrets folder"}">${f.pair === "master" ? "master" : "paired"}</span>` : ""}</td><td><span class="ver">v${f.version}</span></td>` +
     `<td class="muted nowrap">${esc(f.edited)}</td><td>${chip(f.status)}</td></tr>`).join("");
   $("#filesPane").innerHTML = `
     <div class="pane-head">
@@ -669,6 +677,7 @@ function renderDetail() {
       <h2 class="mono" style="font-size:16px">${esc(f.name)}</h2>
       <div class="path mono">${esc(tilde(f.source))}</div>
       <div class="note">${chip(f.status)}<span>${esc(EXPLAIN[f.status] || "")}</span></div>
+      ${pairBox(f.pair)}
       <div class="btns">
         <a class="btn primary" href="${dl(f.path)}" download>Download</a>
         <button class="btn" data-act="restore-file">Restore to project</button>
@@ -682,6 +691,37 @@ function renderDetail() {
       ${pre}
     </div>
     ${content}`;
+}
+
+/* Where a paired file's other side is, with a way to open it. */
+function pairBox(p) {
+  if (!p) return "";
+  const states = { "in sync": ["In sync", "ok"], conflict: ["Conflict", "bad"] };
+  const sc = st => { const s = states[st] || [st.replace(/^./, c => c.toUpperCase()), "warn"]; return `<span class="chip ${s[1]}">${esc(s[0])}</span>`; };
+  if (p.role === "copy") {
+    return `<div class="pairbox"><div class="pb-head"><b>Paired with its master</b>${sc(p.state)}</div>
+      <p>This file and its master are kept identical, both ways: edit either one.</p>
+      <div class="pb-row"><span class="pb-k">Master</span><span class="mono">${esc(p.master)}</span>
+        <button class="link" data-goto="${esc(p.master)}">Open</button></div>
+      <div class="pb-foot"><button class="link" data-gosecret="${esc(p.copy)}">Open in Secrets view</button></div></div>`;
+  }
+  return `<div class="pairbox"><div class="pb-head"><b>Master copy</b><span class="muted small">${p.copies.length} project cop${p.copies.length > 1 ? "ies" : "y"}</span></div>
+    <p>Projects use synced copies of this file. Edit it here or in a project; the other side follows.</p>
+    ${p.copies.map(c => `<div class="pb-row"><span class="pb-k">Copy</span><span class="mono">${esc(c.copy)}</span>${sc(c.state)}
+      <button class="link" data-goto="${esc(c.copy)}">Open</button></div>`).join("")}
+    <div class="pb-foot"><button class="link" data-gosecret="${esc(p.copies[0].copy)}">Open in Secrets view</button></div></div>`;
+}
+async function gotoFile(path) {
+  try {
+    const f = await api("/api/file?path=" + enc(path));
+    if (S.view !== "files") setView("files");
+    await selectProject(f.project, true);
+    await selectFile(path);
+  } catch (e) { toast(e.message, true); }
+}
+function gotoSecret(copy) {
+  SX.section = "pairs"; SX.sel = { kind: "pair", id: copy };
+  setView("secrets");
 }
 
 const KV_RE = /^(\s*#?\s*(?:export\s+)?[A-Za-z_][\w.\-]*\s*[=:]\s*)(.*)$/;
@@ -1545,16 +1585,7 @@ async function secAction(act, el) {
         SX.sel = null; renderSecDetailEmpty();
       }
       break;
-    case "history": {
-      const path = srelPath(p.master);
-      try {
-        const f = await api("/api/file?path=" + enc(path));
-        setView("files");
-        await selectProject(f.project, true);
-        await selectFile(path);
-      } catch (e) { toast("No history for the master yet: " + e.message, true); }
-      break;
-    }
+    case "history": await gotoFile(srelPath(p.master)); break;
     case "open-master": api("/api/secrets/open", { what: "master", copy: p.copy }).catch(e => toast(e.message, true)); break;
     case "open-copy": openIn("source", p.copy); break;
     case "open-source": openIn("source", el.dataset.path); break;
@@ -1673,6 +1704,10 @@ $("#filesPane").addEventListener("keydown", e => {
 });
 
 $("#detailPane").addEventListener("click", e => {
+  const g = e.target.closest("[data-goto]");
+  if (g) { gotoFile(g.dataset.goto); return; }
+  const gs = e.target.closest("[data-gosecret]");
+  if (gs) { gotoSecret(gs.dataset.gosecret); return; }
   const act = e.target.closest("[data-act]");
   if (!act) return;
   const f = S.fileData, v = act.dataset.v ? +act.dataset.v : null;

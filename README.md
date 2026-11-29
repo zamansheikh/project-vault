@@ -11,6 +11,9 @@ Firebase configs, keystores, signing keys). It keeps every version of them, plus
 encrypted copies in the cloud and on a USB drive that you can open even from
 Windows, and it does all of this without you having to think about it.
 
+It can also keep the **master copy** of every secret in one folder you manage,
+while each project keeps a real, synced copy where its tools expect it.
+
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS-000000?logo=apple&logoColor=white)](#install)
 [![zsh](https://img.shields.io/badge/zsh-script-4EAA25?logo=gnubash&logoColor=white)](src/vault)
 [![Python: standard library only](https://img.shields.io/badge/python-stdlib%20only-3776AB?logo=python&logoColor=white)](src/vault_ui.py)
@@ -54,23 +57,30 @@ and puts an encrypted copy somewhere safe. It changes nothing in your repos.
 - **Keeps your folder layout.** `current/` mirrors your projects folder, so you
   always know where a file belongs.
 - **Runs on its own.** A low-priority background job runs every 15 minutes and at login.
+- **One secrets folder.** Keep the master copy of each secret in
+  `_Secrets/` and let each project keep a real file that stays identical to it,
+  both ways. Two apps can share one master. Conflicts are never overwritten;
+  you choose which side to keep. ([More](#one-secrets-folder-master-copies))
 - **Encrypted copies off your Mac.** It saves AES-256 copies to iCloud Drive
   (or any cloud folder) and to a USB drive whenever it is plugged in. It opens
   each copy to check it before keeping it.
 - **Recoverable without a Mac.** Every copy is saved as a `.dmg` for Macs *and*
   as a `.tar.gz.enc` that opens on Windows (one PowerShell command) and Linux.
 - **Comes with a window.** You can browse, compare, download, restore and add
-  files there. It runs only on your Mac, and values stay hidden until you ask to see them.
+  files there, and manage the secrets folder (pairs, conflicts, adopting a
+  project's secrets). It runs only on your Mac, and values stay hidden until you ask to see them.
 - **Restores with one command.** `vault restore acme/shop-app` puts every file
   back where it belongs.
 - **Needs nothing extra.** It uses zsh, Python's standard library and tools
-  built into macOS. It is about 2,800 lines you can read.
+  built into macOS. It is about 5,000 lines you can read.
 
 ## How it works
 
 ```mermaid
 flowchart LR
+    S["_Secrets<br/>master copies"] <-- "kept identical,<br/>both ways" --> P
     P["Your projects<br/>~/Documents/…"] -- "every 15 minutes<br/>only files git ignores" --> C["_ProjectVault/current<br/>latest copy, same paths"]
+    S -- "backed up too" --> C
     C -- "when a file changes" --> H["_ProjectVault/history<br/>.env.v1, .env.v2, …"]
     C -- "a day after a change,<br/>at least weekly" --> D["Encrypted copy, checked<br/>.dmg (Mac) + .tar.gz.enc (Windows, Linux)"]
     D --> I["iCloud Drive<br/>or any cloud folder"]
@@ -167,40 +177,18 @@ in your browser, but it is served only from your own Mac.
 
 <img src="docs/backups.png" alt="The Backups menu: automatic backup is on with a Back up now button; the backup password is set; the cloud copy is on with its newest copy listed; the USB drive is plugged in, ExFAT, opens on Mac and Windows, with its two newest copies and buttons to copy now, show in Finder, change drive or stop using it.">
 
+<img src="docs/secrets.png" alt="The Secrets view: counters for pairs in sync, conflicts, files not in the secrets folder yet and server snapshots; a list of pairs grouped by project with each master under its project file; a selected .env pair in conflict, with its master and project copy side by side, buttons to keep either one, and the differences with the values hidden.">
 
-- **Secrets view** (the **Files | Secrets** switch at the top). Everything in the
-  [secrets folder](#one-secrets-folder-master-copies), in one place:
-  - every pair, grouped by project, with its state; **Needs attention** lists
-    the ones that are not in sync, and conflicts show a red badge on the switch
-  - a pair's master and project copy side by side (size, last edit, SHA-256,
-    Show in Finder) and what differs between them, values hidden until you tick
-    **Show values**; settle a conflict with **Keep the master** or **Keep the
-    project copy**, see the master's **Version history**, or **Unpair**
-  - **Not in secrets yet**: project secrets without a master, and those already
-    in the secrets folder byte for byte; **Adopt this file** or **Adopt project**
-    first shows where each file goes, then does it
-  - **Server snapshots**: the server `.env` copies in `servers/env/` and how
-    each compares with your local file
-
-  <img src="docs/secrets.png" alt="The Secrets view: counters for pairs in sync, conflicts, files not in the secrets folder yet and server snapshots; a list of pairs grouped by project with each master under its project file; a selected .env pair in conflict, with its master and project copy side by side, buttons to keep either one, and the differences with the values hidden.">
-
-- **Backups menu.** Everything about keeping copies, in one place:
-  - turn automatic backup on or off, or **Back up now**
-  - set or change the backup password
-  - cloud copy: **Use iCloud Drive** or **Choose a folder…**, then Copy now, Show in Finder, Turn off
-  - USB drive: pick one of the plugged-in drives (its format, free space and
-    whether Windows can read it are shown; drives are never erased), then Copy
-    now, Show in Finder, Change drive, Stop using
-- **Restore menu.** Every file that is missing from your projects in one list
-  (tick and restore), and **Recover from this copy** to bring the vault back from
-  an encrypted copy in the cloud or on the USB drive.
-- **Status at a glance.** The top bar shows how many files are missing or
-  changed, when the last backup and encrypted copies ran, and whether the
-  background job is on.
-- **Per file.** View any version, compare two versions, download any version,
-  or restore it into the project.
-- **Per project.** Download all of a project's files as a `.zip`, or restore them all at once.
-- **Sync now**, **Copy now** (encrypted copy) and **Open in Finder** are one click away.
+- **Files.** Every project's backed-up files: view, compare, download or restore
+  any version, or a whole project at once.
+- **Secrets.** The [secrets folder](#one-secrets-folder-master-copies): every
+  pair and its state, a conflict's two sides with **Keep the master** / **Keep
+  the project copy**, and **Adopt** for project secrets that have no master yet
+  (it shows where each file goes first).
+- **Backups.** Automatic backup on or off, the password, the cloud folder and
+  the USB drive (drives are never erased).
+- **Restore.** Every file missing from your projects in one list, and **Recover
+  from this copy** to rebuild the vault from an encrypted copy.
 
 ## Commands
 
@@ -217,7 +205,6 @@ in your browser, but it is served only from your own Mac.
 | `vault usb setup` | Keep encrypted copies on a USB drive whenever it is plugged in |
 | `vault offsite` / `vault offsite status` | Make encrypted copies now, everywhere set up / show where and when |
 | `vault usb now` / `vault usb remove` | Copy to the USB drive now / stop using it (its copies are kept) |
-| `vault offsite setup icloud` / `vault offsite setup <folder>` / `vault offsite remove` | Same as the window's buttons, without questions |
 | `vault password` | Change the backup password |
 | `vault recover <copy>` | Bring back files from an encrypted copy (`.tar.gz.enc` or `.dmg`); only adds what the vault is missing |
 | `vault service` | Is the background job on? When did the last backup and copy run? |
@@ -258,9 +245,10 @@ from its master (a fresh clone), and a missing master is put back from the copy.
 **Nothing is deleted**: a file is saved in `history/` (`<name>.before-sync_<date>`)
 before it is overwritten, and both sides keep their full version history.
 
-Copies are real files, not symlinks, so Docker builds, tools that rewrite their
-config (`flutterfire configure`) and a missing secrets folder never break a
-project. Design notes: [docs/design-2.0.md](docs/design-2.0.md).
+Copies are real files, not symlinks: a symlink breaks Docker builds, is replaced
+by tools that rewrite their config (`flutterfire configure`), and leaves the
+project without its file when the secrets folder is missing. Design notes:
+[docs/design-2.0.md](docs/design-2.0.md).
 
 ## Encrypted copies off your Mac
 
@@ -338,10 +326,6 @@ Files that already exist are left alone unless you add `-Overwrite`.
 openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -in ProjectVault-<date>.tar.gz.enc | tar -xzf -
 ```
 
-> Project Vault itself runs on macOS only. On Windows you can always get every
-> file back and keep working; the automatic backups resume when you install
-> Project Vault on a Mac again.
-
 ## Getting files back
 
 **You deleted or re-cloned a project.**
@@ -408,14 +392,9 @@ file is first saved in `history/` as `<name>.pre-restore_<date>`.
 
 ## Background job
 
-```bash
-vault service   # on or off, last backup, last cloud and USB copy, window open or closed
-vault stop      # off, and stays off after a restart
-vault start     # on again
-```
-
 It runs every 15 minutes, at login, and whenever a drive is plugged in (so a USB
-copy starts right away).
+copy starts right away). `vault service`, `vault stop` and `vault start` check
+and switch it.
 
 Its log is `~/Library/Logs/ProjectVault/agent.log`. If the log ever says
 `cannot read` or `could not write`, macOS blocked the job from a protected
@@ -455,17 +434,11 @@ You can use both.
 </details>
 
 <details>
-<summary><b>Does it upload anything?</b></summary>
-
-No. The only things that ever leave the vault folder are the encrypted copies,
-written to the folder or USB drive you chose. The window talks only to your own Mac.
-</details>
-
-<details>
 <summary><b>Does it see changes instantly?</b></summary>
 
 No. It checks every 15 minutes. Run `vault sync`, or click **Sync now**, to back
-up right away.
+up right away. The same goes for pairs: an edit to a master or its project copy
+reaches the other side at the next sync.
 </details>
 
 <details>
@@ -492,12 +465,11 @@ Credential Manager instead; contributions are welcome.
 zsh tests/smoke.sh
 ```
 
-This runs `src/vault` against a throwaway folder and checks 46 things: what is
-picked up and skipped, versions, missing sources, restores, lock recovery,
-recovering from a copy, both encrypted formats (they must refuse a wrong password, and the `.tar.gz.enc` must
-open with OpenSSL 3, as shipped with Git for Windows, using the same command as
-the Windows script), and USB copies on an ExFAT disk image standing in for a
-drive. It never touches your real vault, background job or login Keychain.
+This runs `src/vault` against a throwaway folder: 74 checks covering backups,
+versions, restores, the secrets folder (pairs, conflicts, and that no file is
+ever deleted), both encrypted formats (including OpenSSL 3 as on Windows) and a
+USB copy on a disk image. It never touches your real vault, background job or
+Keychain.
 
 | Path | What it is |
 |---|---|
@@ -505,6 +477,7 @@ drive. It never touches your real vault, background job or login Keychain.
 | `src/vault_ui.py`, `src/vault_ui.html` | The window's local server and page |
 | `src/ProjectVaultAgent.c` | The small program launchd starts, so macOS permissions can go to it instead of `/bin/zsh` |
 | `install.sh`, `uninstall.sh` | Install, update and remove |
+| `docs/design-2.0.md` | The design of the secrets folder (master copies and synced project copies) |
 | `tools/restore-windows.ps1` | Opens a `.tar.gz.enc` copy on Windows and puts files back into your projects |
 | `assets/` | The app icon and the script that draws it |
 

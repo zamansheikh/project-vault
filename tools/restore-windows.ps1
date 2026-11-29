@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-  Unpack a Project Vault backup on Windows, and optionally put every file back
-  into your projects.
+  Unpack a Project Vault backup on Windows, and put its files into your projects,
+  wherever they live on this PC.
 
 .DESCRIPTION
   Project Vault saves each encrypted backup twice: a .dmg for Macs, and a
@@ -10,11 +10,18 @@
   It asks for the backup password (it is not shown or saved), decrypts the
   archive with OpenSSL from Git for Windows, and unpacks it with the tar.exe
   built into Windows 10 and 11. Inside is a _ProjectVault folder: every file is
-  in _ProjectVault\current, at the same path it had in your projects folder.
+  in _ProjectVault\current, at the same path it had in the Mac's projects folder.
 
-  With -ProjectsFolder it also copies each file back into that folder (into the
-  projects you cloned again). Files that already exist are left alone unless
-  you add -Overwrite.
+  Putting files back (-ProjectsFolder and/or -Map):
+  - each file goes to the same path under -ProjectsFolder, unless a -Map line
+    says where that project lives on this PC;
+  - only into folders that already exist (projects you cloned here); add -All
+    to create missing folders too;
+  - files that already exist are left alone unless you add -Overwrite;
+  - -Preview shows where every file would go and copies nothing.
+
+  After the first run the backup stays unpacked in -Destination, so later runs
+  can leave out the archive (and the password).
 
   Needs: Windows 10 (1803 or later) or Windows 11, and Git for Windows
   (https://git-scm.com/download/win), which includes OpenSSL.
@@ -25,26 +32,45 @@
   Unpacks into %USERPROFILE%\ProjectVault-restore.
 
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File restore-windows.ps1 "ProjectVault-2026-11-23_140400.tar.gz.enc" -ProjectsFolder C:\code
+  powershell -ExecutionPolicy Bypass -File restore-windows.ps1 -MakeMap projects-map.txt
 
-  Unpacks, then copies every backed-up file to the same path under C:\code
-  (for example C:\code\acme\shop-backend\.env).
+  Writes a starter map listing every project in the backup. Fill in where each
+  one lives on this PC (lines you leave commented out use -ProjectsFolder).
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File restore-windows.ps1 -ProjectsFolder C:\code -Map projects-map.txt -Preview
+
+  Shows where every file would go; copies nothing. Run it again without -Preview to do it.
 
 .LINK
   https://github.com/zamansheikh/project-vault
 #>
 [CmdletBinding()]
 param(
-  [Parameter(Mandatory = $true, Position = 0)]
+  # The ProjectVault-<date>.tar.gz.enc file. Leave it out to reuse the backup
+  # already unpacked in -Destination.
+  [Parameter(Position = 0)]
   [string] $Archive,
 
   # Where to unpack the backup.
   [string] $Destination = (Join-Path $env:USERPROFILE "ProjectVault-restore"),
 
-  # Also copy every file back to the same path under this folder.
+  # Your projects folder on this PC: files go to the same path under it.
   [string] $ProjectsFolder,
 
-  # With -ProjectsFolder: replace files that already exist.
+  # A map file: "mac/project/path = C:\where\it\is\here" per line.
+  [string] $Map,
+
+  # Write a starter map file listing every project in the backup, then stop.
+  [string] $MakeMap,
+
+  # Show what would be copied where; copy nothing.
+  [switch] $Preview,
+
+  # Also create folders that do not exist on this PC (by default they are skipped).
+  [switch] $All,
+
+  # Replace files that already exist.
   [switch] $Overwrite
 )
 
@@ -67,6 +93,14 @@ function Find-OpenSSL {
   if ($cmd) { return $cmd.Source }
   return $null
 }
+
+$current = Join-Path $Destination "_ProjectVault\current"
+if (-not $Archive) {
+  if (-not (Test-Path -LiteralPath $current)) {
+    throw "Give the ProjectVault-<date>.tar.gz.enc file (nothing is unpacked in $Destination yet)."
+  }
+  Write-Host "Using the backup already unpacked in $Destination"
+} else {
 
 # ---------- checks ----------
 if (-not (Test-Path -LiteralPath $Archive)) { throw "File not found: $Archive" }
@@ -123,37 +157,115 @@ $code = $LASTEXITCODE
 Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue
 if ($code -ne 0) { throw "Could not unpack the archive (tar exit code $code)." }
 
-$current = Join-Path $Destination "_ProjectVault\current"
 if (-not (Test-Path -LiteralPath $current)) { throw "Unpacked, but $current is missing. Is this a Project Vault backup?" }
 
 Write-Host ""
 Write-Host "Unpacked into $Destination" -ForegroundColor Green
 Write-Host "Every file is in $current, at the same path it had in your projects folder."
 Write-Host "Older versions are in $(Join-Path $Destination '_ProjectVault\history')."
+}
+
+# ---------- starter map ----------
+if ($MakeMap) {
+  $index = Join-Path $Destination "_ProjectVault\.state\index.tsv"
+  $projects = @()
+  if (Test-Path -LiteralPath $index) {
+    $projects = Get-Content -LiteralPath $index | ForEach-Object { ($_ -split "`t")[1] } |
+      Where-Object { $_ -and $_ -notlike "(*" -and $_ -notlike "_Secrets*" } | Sort-Object -Unique
+  }
+  $lines = @(
+    "# Where each project from the Mac lives on this PC.",
+    "# One line per project:  <path on the Mac, inside the projects folder> = <folder on this PC>",
+    "# A relative folder is taken inside -ProjectsFolder. Lines that stay commented",
+    "# out use the same path under -ProjectsFolder.",
+    "#",
+    "#   addalive/addalive-backend = D:\work\adda-backend",
+    ""
+  ) + ($projects | ForEach-Object { "# $_ = " })
+  Set-Content -LiteralPath $MakeMap -Value $lines -Encoding UTF8
+  Write-Host "Wrote $MakeMap with $($projects.Count) projects. Fill in the ones that live somewhere else on this PC," -ForegroundColor Green
+  Write-Host "then run with -Map $MakeMap -Preview."
+  return
+}
 
 # ---------- put files back ----------
-if ($ProjectsFolder) {
-  New-Item -ItemType Directory -Force -Path $ProjectsFolder | Out-Null
-  $ProjectsFolder = (Resolve-Path -LiteralPath $ProjectsFolder).Path
-  $copied = 0; $kept = 0; $failed = 0
+if ($ProjectsFolder -or $Map) {
+  if ($ProjectsFolder) {
+    if (-not (Test-Path -LiteralPath $ProjectsFolder)) {
+      if ($Preview -or -not $All) { throw "Projects folder not found: $ProjectsFolder" }
+      New-Item -ItemType Directory -Force -Path $ProjectsFolder | Out-Null
+    }
+    $ProjectsFolder = (Resolve-Path -LiteralPath $ProjectsFolder).Path
+  }
+
+  # The map: longest Mac path first, so acme/shop/api wins over acme/shop.
+  $routes = @()
+  if ($Map) {
+    if (-not (Test-Path -LiteralPath $Map)) { throw "Map file not found: $Map" }
+    $n = 0
+    foreach ($line in Get-Content -LiteralPath $Map) {
+      $n++
+      $t = $line.Trim()
+      if (-not $t -or $t.StartsWith("#")) { continue }
+      $eq = $t.IndexOf("=")
+      if ($eq -lt 1) { Write-Warning "map line $n is not 'mac/path = folder': $t"; continue }
+      $mac = $t.Substring(0, $eq).Trim().Replace("\", "/").Trim("/")
+      $win = $t.Substring($eq + 1).Trim().Trim('"')
+      if (-not $mac -or -not $win) { Write-Warning "map line $n is incomplete: $t"; continue }
+      if (-not [IO.Path]::IsPathRooted($win)) {
+        if (-not $ProjectsFolder) { Write-Warning "map line ${n}: '$win' is relative, so -ProjectsFolder is needed"; continue }
+        $win = Join-Path $ProjectsFolder $win
+      }
+      $routes += [pscustomobject]@{ Mac = $mac; Win = $win }
+    }
+    $routes = @($routes | Sort-Object { $_.Mac.Length } -Descending)
+  }
+
+  $copied = 0; $kept = 0; $failed = 0; $nofolder = 0; $unmapped = 0
+  if ($Preview) { Write-Host ""; Write-Host "Preview: nothing is copied." -ForegroundColor Yellow }
   Get-ChildItem -LiteralPath $current -Recurse -File -Force | ForEach-Object {
-    $rel = $_.FullName.Substring($current.Length).TrimStart('\', '/')
-    $target = Join-Path $ProjectsFolder $rel
+    $rel = $_.FullName.Substring($current.Length).TrimStart('\', '/').Replace("\", "/")
+    $target = $null
+    foreach ($r in $routes) {
+      if ($rel -eq $r.Mac -or $rel.StartsWith($r.Mac + "/")) {
+        $rest = $rel.Substring($r.Mac.Length).TrimStart("/")
+        $target = if ($rest) { Join-Path $r.Win ($rest.Replace("/", "\")) } else { $r.Win }
+        break
+      }
+    }
+    if (-not $target) {
+      if (-not $ProjectsFolder) { $unmapped++; return }
+      $target = Join-Path $ProjectsFolder ($rel.Replace("/", "\"))
+    }
+    $folder = Split-Path -Parent $target
+    if (-not (Test-Path -LiteralPath $folder) -and -not $All) {
+      $nofolder++
+      Write-Verbose "no folder here, skipped: $rel"
+      return
+    }
     if ((Test-Path -LiteralPath $target) -and -not $Overwrite) {
       $kept++
-      Write-Host "  already there: $rel"
-    } else {
-      try {
-        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
-        Copy-Item -LiteralPath $_.FullName -Destination $target -Force
-        $copied++
-        Write-Host "  restored:      $rel"
-      } catch {
-        $failed++
-        Write-Warning "could not restore ${rel}: $($_.Exception.Message)"
-      }
+      Write-Host "  already there: $target"
+      return
+    }
+    if ($Preview) {
+      $copied++
+      Write-Host "  would copy:    $rel  ->  $target"
+      return
+    }
+    try {
+      New-Item -ItemType Directory -Force -Path $folder | Out-Null
+      Copy-Item -LiteralPath $_.FullName -Destination $target -Force
+      $copied++
+      Write-Host "  restored:      $rel  ->  $target"
+    } catch {
+      $failed++
+      Write-Warning "could not restore ${rel}: $($_.Exception.Message)"
     }
   }
   Write-Host ""
-  Write-Host "$copied restored into $ProjectsFolder, $kept already there (add -Overwrite to replace them), $failed failed." -ForegroundColor Green
+  $verb = if ($Preview) { "would be copied" } else { "restored" }
+  Write-Host "$copied $verb, $kept already there (add -Overwrite to replace them), $failed failed." -ForegroundColor Green
+  if ($nofolder) { Write-Host "$nofolder skipped: their folder does not exist on this PC (clone the project, map it with -Map, or add -All). -Verbose lists them." }
+  if ($unmapped) { Write-Host "$unmapped skipped: not in the map (add -ProjectsFolder for the rest)." }
 }

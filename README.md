@@ -325,14 +325,25 @@ powershell -ExecutionPolicy Bypass -File restore-windows.ps1 "D:\ProjectVault Ba
 
 It asks for the password and unpacks into `%USERPROFILE%\ProjectVault-restore`.
 Every file is in `_ProjectVault\current`, at the same path it had on the Mac.
-Clone your projects on Windows, then add `-ProjectsFolder` and every `.env`,
-keystore and config goes back into place:
+
+To put the files into your projects on this PC (later runs reuse the unpacked
+backup, so you only type the password once):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File restore-windows.ps1 "…\ProjectVault-….tar.gz.enc" -ProjectsFolder C:\code
+# 1. Optional: your projects live in other folders here than on the Mac.
+.\restore-windows.ps1 -MakeMap map.txt          # lists every project; fill in the ones that moved:
+                                                 #   addalive/addalive-backend = D:\work\adda-backend
+# 2. See where every file would go. Nothing is copied.
+.\restore-windows.ps1 -ProjectsFolder C:\code -Map map.txt -Preview
+# 3. Do it.
+.\restore-windows.ps1 -ProjectsFolder C:\code -Map map.txt
 ```
 
-Files that already exist are left alone unless you add `-Overwrite`.
+Files go only into folders that already exist (projects you cloned on this PC);
+the rest are skipped and counted, unless you add `-All`. Files that already
+exist are left alone unless you add `-Overwrite`. This is a one-time copy:
+Project Vault does not run on Windows, so edits made there do not flow back to
+the Mac.
 
 **On Linux, or in Git Bash on Windows:**
 

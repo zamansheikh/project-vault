@@ -195,7 +195,8 @@ in your browser, but it is served only from your own Mac.
   the project copy**, **Adopt** for project secrets that have no master yet
   (it shows where each file goes first), and each server `.env` snapshot
   compared with your local file, setting by setting, with filters, sorting, and
-  **Use server value** / **Add to this Mac** (applied in the editor, saved by you).
+  **Use server value**, **Add to this Mac**, **Remove from this Mac** and
+  **Edit** (applied in the editor, saved by you).
 - **Backups.** Automatic backup on or off, the password, the cloud folder and
   the USB drive (drives are never erased).
 - **Restore.** Every file missing from your projects in one list, and **Recover

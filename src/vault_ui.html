@@ -1677,8 +1677,10 @@ function renderServerCompare() {
     .sort((a, b) => SX.csort === "name" ? a.key.localeCompare(b.key) : order[a.state] - order[b.state] || a.key.localeCompare(b.key));
   const L = { differs: "Different", server: "Only on the server", local: "Only on this Mac", same: "Same" };
   const can = c.local && c.localExists;
-  const act = r => !can ? "" : r.state === "differs" ? `<button class="btn mini" data-use="${esc(r.key)}">Use server value</button>`
-    : r.state === "server" ? `<button class="btn mini" data-add="${esc(r.key)}">Add to this Mac</button>` : "";
+  const edit = r => `<button class="btn mini ghost" data-editkey="${esc(r.key)}" title="Change this value on this Mac">Edit</button>`;
+  const act = r => !can ? "" : r.state === "differs" ? `<button class="btn mini" data-use="${esc(r.key)}">Use server value</button>${edit(r)}`
+    : r.state === "server" ? `<button class="btn mini" data-add="${esc(r.key)}">Add to this Mac</button>`
+    : r.state === "local" ? `<button class="btn mini danger" data-rmkey="${esc(r.key)}">Remove from this Mac</button>${edit(r)}` : edit(r);
   el.innerHTML = `
     <div class="mtools">
       <div class="filters">${["differs", "server", "local", "same"].map(k => `<button class="fchip ${SX.cf.has(k) ? "on" : ""}" data-cf="${k}">${L[k]} ${n[k]}</button>`).join("")}</div>
@@ -1691,7 +1693,7 @@ function renderServerCompare() {
       <button class="btn" data-srvbulk="open">Open in the editor</button>
       <span class="muted small">Opens the editor with the change made; nothing is saved until you click Save there.</span></div>` : ""}
     <p class="muted small" style="margin:0 0 10px">Snapshot taken ${esc(c.taken || "earlier")}${c.local ? ` · this Mac: <span class="mono">${esc(c.local)}</span>` : " · no file on this Mac to compare with"}.</p>` +
-    (rows.length ? `<table class="tbl cmp"><thead><tr><th>Setting</th><th>On the server</th><th>On this Mac</th>${can ? `<th style="width:136px"></th>` : ""}</tr></thead><tbody>` +
+    (rows.length ? `<table class="tbl cmp"><thead><tr><th>Setting</th><th>On the server</th><th>On this Mac</th>${can ? `<th style="width:210px"></th>` : ""}</tr></thead><tbody>` +
       rows.map(r => `<tr class="cmp-${r.state}"><td class="mono">${esc(r.key)}</td>` +
         `<td class="mono">${r.state === "local" ? miss("not on the server") : val(r.server)}</td>` +
         `<td class="mono">${r.state === "server" ? miss(c.localExists ? "missing" : "—") : val(r.local)}</td>` +
@@ -1967,6 +1969,11 @@ async function openEditor(path, opts) {
   $("#editor").showModal();
   edTab("text");
   $("#edTa").setSelectionRange(0, 0); $("#edTa").scrollTop = 0; edSyncScroll();
+  if (opts && opts.tab === "kv" && r.kind === "kv") {
+    edTab("kv");
+    const tr = [...document.querySelectorAll("#edKv tr[data-line]")].find(x => $("input.k", x).value === opts.focusKey);
+    if (tr) { const v = $("input.v", tr); v.type = "text"; v.focus(); v.select(); tr.scrollIntoView({ block: "center" }); }
+  }
   if (opts && opts.src && r.kind === "kv") {
     ED.src = opts.src; ED.sources = null;
     edTab("merge");
@@ -2206,6 +2213,10 @@ for (const id of ["#secList", "#secDetail"]) {
     if (a) { e.stopPropagation(); openAdopt(a.dataset.adopt); return; }
     const cf = e.target.closest("[data-cf]");
     if (cf) { const k = cf.dataset.cf; if (SX.cf.has(k)) SX.cf.delete(k); else SX.cf.add(k); renderServerCompare(); return; }
+    const ek = e.target.closest("[data-editkey]");
+    if (ek) { openEditor(SX.srv.local, { tab: "kv", focusKey: ek.dataset.editkey }); return; }
+    const rk = e.target.closest("[data-rmkey]");
+    if (rk) { serverEdit({ m: "remove", key: rk.dataset.rmkey }); return; }
     const u = e.target.closest("[data-use],[data-add]");
     if (u) { serverEdit({ m: u.dataset.use != null ? "use" : "add", key: u.dataset.use ?? u.dataset.add }); return; }
     const sb = e.target.closest("[data-srvbulk]");

@@ -222,6 +222,14 @@ tr.grp .grp-row{display:flex;align-items:center;justify-content:space-between;ga
 .pb-k{color:var(--muted);width:48px;flex-shrink:0}
 .pb-foot{border-top:1px solid var(--sel-border);padding-top:6px}
 .pb-foot .link{padding-left:0}
+.cmp-sum{display:flex;gap:6px;flex-wrap:wrap}
+.tbl.cmp{table-layout:fixed;border:1px solid var(--border)}
+.tbl.cmp th:first-child{width:34%} .tbl.cmp td{word-break:break-all;font-size:12px;padding:7px 10px;vertical-align:top}
+.tbl.cmp th{padding:7px 10px;background:var(--bg)}
+.tbl.cmp tr.cmp-differs td{background:var(--warn-bg)}
+.tbl.cmp tr.cmp-server td:nth-child(3),.tbl.cmp tr.cmp-local td:nth-child(2){background:var(--bad-bg)}
+.cmp-miss{color:var(--bad);font-family:-apple-system,BlinkMacSystemFont,sans-serif;font-size:11.5px;font-weight:550}
+.tbl.cmp tr.cmp-local .cmp-miss{color:var(--muted)} .tbl.cmp tr.cmp-local td:nth-child(2){background:var(--gray-bg)}
 .plan{list-style:none;margin:0;padding:0;border:1px solid var(--border);border-radius:3px}
 .plan li{display:grid;grid-template-columns:88px 1fr;gap:10px;padding:9px 12px;border-bottom:1px solid var(--border);align-items:start}
 .plan li:last-child{border-bottom:0}
@@ -1255,7 +1263,7 @@ $("#restoreClose").addEventListener("click", () => $("#restoreDialog").close());
 
 /* ---------- Secrets view: master copies and their project copies ---------- */
 
-const SX = { data: null, section: null, sel: null, search: "", reveal: false, pair: null, adopt: null };
+const SX = { srvReveal: false, srvAll: false, srv: null, data: null, section: null, sel: null, search: "", reveal: false, pair: null, adopt: null };
 const SEC_GROUPS = [
   ["attention", "Needs attention"], ["pairs", "All pairs"], ["adopt", "Not in secrets yet"], ["servers", "Server snapshots"],
 ];
@@ -1401,7 +1409,12 @@ async function selectSecret(kind, id, quiet) {
   } else if (kind === "adopt") {
     renderAdoptDetail(SX.data.notAdopted.find(n => n.path === id));
   } else {
+    if (!quiet) { SX.srvReveal = false; SX.srvAll = false; }
+    SX.srv = null;
     renderServerDetail((SX.data.servers || []).find(s => s.mirror === id));
+    try { SX.srv = await api("/api/secrets/server?mirror=" + enc(id)); }
+    catch (e) { const el = $("#srvCompare"); if (el) el.innerHTML = `<div class="error">${esc(e.message)}</div>`; return; }
+    if (SX.sel && SX.sel.id === id) renderServerCompare();
   }
 }
 
@@ -1510,6 +1523,12 @@ function renderServerDetail(s) {
         ${s.local_counterpart ? `<button class="btn" data-sact="open-source" data-path="${esc(s.local_counterpart)}">Show local copy</button>` : ""}</div>
     </div>
     <div class="section">
+      <div class="section-head"><h3>Server vs this Mac</h3>
+        <div class="row"><label class="toggle"><input type="checkbox" id="srvAll" ${SX.srvAll ? "checked" : ""}> Show matching settings</label>
+        <label class="toggle"><input type="checkbox" id="srvReveal" ${SX.srvReveal ? "checked" : ""}> Show values</label></div></div>
+      <div id="srvCompare"><div class="loading" style="padding:0">Comparing…</div></div>
+    </div>
+    <div class="section">
       <table class="facts-tbl">
         ${row("Server", esc(s.server) + (s.host ? ` <span class="muted">(${esc(s.host)})</span>` : ""))}
         ${row("File on server", `<span class="mono">${esc(s.server_file)}</span>`)}
@@ -1518,6 +1537,31 @@ function renderServerDetail(s) {
       </table>
       <p class="muted small" style="margin:12px 0 0">A snapshot is what was on the server when it was taken, not a master of your local file, so it is never paired. Update local files by hand where needed.</p>
     </div>`;
+}
+
+function renderServerCompare() {
+  const el = $("#srvCompare"), c = SX.srv;
+  if (!el || !c) return;
+  if (!c.readable) { el.innerHTML = `<p class="muted">The snapshot file cannot be read as KEY=value settings.</p>`; return; }
+  const n = { differs: 0, server: 0, local: 0, same: 0 };
+  c.rows.forEach(r => n[r.state]++);
+  const val = v => v == null ? "" : !SX.srvReveal ? (v === "" ? `<span class="muted">(empty)</span>` : `<span class="mask">••••••••</span>`)
+    : v === "" ? `<span class="muted">(empty)</span>` : esc(v);
+  const miss = t => `<span class="cmp-miss">${t}</span>`;
+  const order = { differs: 0, server: 1, local: 2, same: 3 };
+  const rows = c.rows.filter(r => SX.srvAll || r.state !== "same").sort((a, b) => order[a.state] - order[b.state]);
+  const sum = [
+    n.differs && `<span class="chip warn">${n.differs} different</span>`,
+    n.server && `<span class="chip warn">${n.server} only on the server</span>`,
+    n.local && `<span class="chip gray">${n.local} only on this Mac</span>`,
+    `<span class="chip ok">${n.same} the same</span>`].filter(Boolean).join(" ");
+  el.innerHTML = `<div class="cmp-sum">${sum}</div>
+    <p class="muted small" style="margin:6px 0 10px">Snapshot taken ${esc(c.taken || "earlier")}${c.local ? ` · this Mac: <span class="mono">${esc(c.local)}</span>` : " · no file on this Mac to compare with"}.</p>` +
+    (rows.length ? `<table class="tbl cmp"><thead><tr><th>Setting</th><th>On the server</th><th>On this Mac</th></tr></thead><tbody>` +
+      rows.map(r => `<tr class="cmp-${r.state}"><td class="mono">${esc(r.key)}</td>` +
+        `<td class="mono">${r.state === "local" ? miss("not on the server") : val(r.server)}</td>` +
+        `<td class="mono">${r.state === "server" ? miss(c.localExists ? "missing" : "—") : val(r.local)}</td></tr>`).join("") +
+      `</tbody></table>` : `<p class="muted">Every setting is the same on both. Tick “Show matching settings” to list them.</p>`);
 }
 
 /* Adopt: show the dry run first, then do it. */
@@ -1626,7 +1670,11 @@ $("#secList").addEventListener("keydown", e => {
   if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selectSecret(tr.dataset.kind, tr.dataset.id); }
   if (e.key === "ArrowDown" || e.key === "ArrowUp") { const n = step(tr); if (n) { e.preventDefault(); n.focus(); } }
 });
-$("#secDetail").addEventListener("change", e => { if (e.target.id === "pairReveal") { SX.reveal = e.target.checked; renderPairDiff(); } });
+$("#secDetail").addEventListener("change", e => {
+  if (e.target.id === "pairReveal") { SX.reveal = e.target.checked; renderPairDiff(); }
+  if (e.target.id === "srvReveal") { SX.srvReveal = e.target.checked; renderServerCompare(); }
+  if (e.target.id === "srvAll") { SX.srvAll = e.target.checked; renderServerCompare(); }
+});
 document.querySelector(".sec-foot").addEventListener("click", e => {
   const b = e.target.closest("[data-sopen]");
   if (b) api("/api/secrets/open", { what: b.dataset.sopen }).catch(err => toast(err.message, true));

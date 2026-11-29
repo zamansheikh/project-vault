@@ -794,11 +794,66 @@ def api_secrets_pair(q):
     return out
 
 
+ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.\-]*)\s*=\s?(.*)$")
+
+
+def read_env(path):
+    """KEY -> value of a KEY=value file, in file order (the last one wins), or None."""
+    try:
+        if os.path.getsize(path) > MAX_PREVIEW:
+            return None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    out = {}
+    for line in lines:
+        m = ENV_LINE.match(line)
+        if m:
+            out.pop(m.group(1), None)
+            out[m.group(1)] = m.group(2).rstrip()
+    return out
+
+
+def api_secrets_server(q):
+    mirror = clean_rel(q_get(q, "mirror", ""))
+    envdir = os.path.join(SECRETS, "servers", "env")
+    entry = next((e for e in server_snapshots() or [] if e.get("mirror") == mirror), None)
+    if not entry:
+        raise ApiError(404, "No server snapshot %s" % mirror)
+    taken = None
+    try:
+        with open(os.path.join(envdir, "INDEX.yaml"), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("mirrored_at:"):
+                    taken = line.split(":", 1)[1].strip().strip("'")
+                    break
+    except OSError:
+        pass
+    srv = read_env(inside(envdir, mirror))
+    local_rel = entry.get("local_counterpart")
+    loc = read_env(inside(ROOT, clean_rel(local_rel))) if local_rel else None
+    rows = []
+    if srv is not None:
+        for k, v in srv.items():
+            if loc is None:
+                rows.append({"key": k, "server": v, "local": None, "state": "server"})
+            elif k not in loc:
+                rows.append({"key": k, "server": v, "local": None, "state": "server"})
+            else:
+                rows.append({"key": k, "server": v, "local": loc[k], "state": "same" if v == loc[k] else "differs"})
+        for k, v in (loc or {}).items():
+            if k not in srv:
+                rows.append({"key": k, "server": None, "local": v, "state": "local"})
+    return {"mirror": mirror, "taken": taken, "rows": rows, "readable": srv is not None,
+            "local": local_rel, "localExists": loc is not None}
+
+
 GET_ROUTES = {
     "/api/summary": api_summary, "/api/project": api_project, "/api/file": api_file,
     "/api/preview": api_preview, "/api/diff": api_diff, "/api/browse": api_browse,
     "/api/candidates": api_candidates, "/api/extras": api_extras, "/api/ping": api_ping,
-    "/api/secrets": api_secrets, "/api/secrets/pair": api_secrets_pair,
+    "/api/secrets": api_secrets, "/api/secrets/pair": api_secrets_pair, "/api/secrets/server": api_secrets_server,
 }
 
 

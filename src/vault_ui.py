@@ -36,6 +36,8 @@ CUR = os.path.join(VAULT, "current")
 HIST = os.path.join(VAULT, "history")
 STATE = os.path.join(VAULT, ".state")
 EXTRAS = os.path.join(VAULT, "extras.txt")
+SECRETS = os.path.abspath(os.environ.get("VAULT_SECRETS") or os.path.join(ROOT, "_Secrets"))
+PAIRS = os.path.join(SECRETS, "pairs.txt")
 HERE = os.path.dirname(os.path.realpath(__file__))
 SCRIPT = os.path.join(HERE, "vault")
 PAGE = os.path.join(HERE, "vault_ui.html")
@@ -537,10 +539,233 @@ def api_ping(q):
     return {"ok": True}
 
 
+# ---------- secrets folder: master copies and their project copies ----------
+# Same rules as `vault sync` (see docs/design-2.0.md). The page only reads here;
+# every change goes through the vault script.
+
+def sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 16), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def secrets_rel():
+    return SECRETS[len(ROOT) + 1:] if SECRETS.startswith(ROOT + "/") else ""
+
+
+def read_pairs():
+    """[(master, copy)] from pairs.txt (or links.txt, its name before 1.3.0)."""
+    path = PAIRS if os.path.exists(PAIRS) else os.path.join(SECRETS, "links.txt")
+    out, seen = [], set()
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith("#") or " -> " not in s:
+            continue
+        m, c = (x.strip() for x in s.split(" -> ", 1))
+        if m.startswith(SECRETS + "/"):
+            m = m[len(SECRETS) + 1:]
+        if c.startswith(ROOT + "/"):
+            c = c[len(ROOT) + 1:]
+        if not m or not c or c in seen or ".." in m.split("/") or ".." in c.split("/"):
+            continue
+        seen.add(c)
+        out.append((m, c))
+    return out
+
+
+def read_pair_state():
+    path = os.path.join(STATE, "pairs.tsv")
+    if not os.path.exists(path):
+        path = os.path.join(STATE, "links.tsv")
+    st = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                p = line.rstrip("\n").split("\t")
+                if len(p) >= 3:
+                    st[p[0]] = (p[1], p[2])
+    except OSError:
+        pass
+    return st
+
+
+PAIR_STATES = {
+    "in sync": ("In sync", "ok", "Both files have the same content."),
+    "copy out": ("Copy missing", "warn", "The project copy is missing. The next sync writes it from the master."),
+    "project not here": ("Project not here", "gray", "The project's folder is not on this Mac, so there is nothing to sync."),
+    "both missing": ("Both missing", "bad", "Neither the master nor the project copy exists. Their old versions are in the vault history."),
+    "master back": ("Master missing", "warn", "The master is missing. The next sync puts it back from the project copy."),
+    "master changed": ("Master changed", "warn", "The master was edited. The next sync copies it into the project."),
+    "copy changed": ("Copy changed", "warn", "The project copy was edited. The next sync copies it into the master."),
+    "conflict": ("Conflict", "bad", "Both files changed since the last sync, so nothing was written. Choose which content to keep; the other is saved in history."),
+}
+
+
+def pair_state(master, copy, last):
+    mf, cf = os.path.join(SECRETS, master), os.path.join(ROOT, copy)
+    hm = sha256(mf) if os.path.isfile(mf) else None
+    hc = sha256(cf) if os.path.isfile(cf) else None
+    if not hm and not hc:
+        return "both missing"
+    if not hc:
+        return "copy out" if os.path.isdir(os.path.dirname(cf)) else "project not here"
+    if not hm:
+        return "master back"
+    if hm == hc:
+        return "in sync"
+    if last and last == hc:
+        return "master changed"
+    if last and last == hm:
+        return "copy changed"
+    return "conflict"
+
+
+def server_kind(status):
+    s = status.upper()
+    if s.startswith("IN SYNC"):
+        return "ok", "Matches"
+    if status.startswith("dev/production settings only"):
+        return "ok", "Expected differences"
+    if s.startswith("LOCAL IS BEHIND"):
+        return "warn", "Local is behind"
+    if s.startswith("VALUES DIFFER"):
+        return "warn", "Values differ"
+    if s.startswith("NO LOCAL COPY"):
+        return "gray", "Server only"
+    return "gray", "Note"
+
+
+def server_snapshots():
+    idx = os.path.join(SECRETS, "servers", "env", "INDEX.yaml")
+    out, cur = [], None
+    try:
+        with open(idx, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        s = line.strip()
+        if s.startswith("- server:"):
+            cur = {}
+            out.append(cur)
+            s = s[2:]
+        if cur is None or ":" not in s:
+            continue
+        k, v = s.split(":", 1)
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] == "'":
+            v = v[1:-1].replace("''", "'")
+        cur[k.strip()] = v
+    for e in out:
+        e["kind"], e["label"] = server_kind(e.get("status", ""))
+        if e.get("local_counterpart") in (None, "", "none"):
+            e["local_counterpart"] = None
+    return out
+
+
+def secrets_index():
+    """sha256 -> path inside SECRETS, for files a project file may be a copy of
+    (same exclusions as `vault check`)."""
+    shas = {}
+    for dp, dns, fns in os.walk(SECRETS):
+        r = os.path.relpath(dp, SECRETS)
+        top = r.split("/")[0]
+        if top in ("projects", "backups", ".vault") or r.startswith("servers/env"):
+            dns[:] = []
+            continue
+        for fn in fns:
+            if fn == ".DS_Store" or (r == "." and fn in ("pairs.txt", "links.txt", "README.md")):
+                continue
+            p = os.path.join(dp, fn)
+            h = sha256(p)
+            if h and h not in shas:
+                shas[h] = os.path.relpath(p, SECRETS)
+    return shas
+
+
+def api_secrets(q):
+    srel = secrets_rel()
+    state = read_pair_state()
+    idx = load_index()
+    pairs = []
+    for m, c in read_pairs():
+        last = state.get(c, (None, None))
+        st = pair_state(m, c, last[1] if last[0] == m else None)
+        pairs.append({"master": m, "copy": c, "state": st, "project": project_of(c, idx)})
+    paired = {p["copy"] for p in pairs}
+    shas = secrets_index() if os.path.isdir(SECRETS) else {}
+    not_adopted = []
+    for rel, (proj, srcstat) in sorted(idx.items(), key=lambda kv: kv[0].lower()):
+        if srcstat != "ok" or rel in paired or (srel and (rel == srel or rel.startswith(srel + "/"))):
+            continue
+        full = os.path.join(ROOT, rel)
+        if not os.path.isfile(full):
+            continue
+        h = sha256(full)
+        not_adopted.append({"path": rel, "project": proj or guess_project(rel),
+                            "same": shas.get(h), "key": bool(re.search(r"\.(jks|keystore|p12|p8)$", rel))})
+    servers = server_snapshots()
+    counts = {"pairs": len(pairs), "inSync": sum(p["state"] == "in sync" for p in pairs),
+              "conflicts": sum(p["state"] == "conflict" for p in pairs),
+              "pending": sum(p["state"] not in ("in sync", "conflict", "project not here") for p in pairs),
+              "notAdopted": len(not_adopted), "notAdoptedProjects": len({n["project"] for n in not_adopted}),
+              "keys": sum(n["key"] for n in not_adopted),
+              "servers": len(servers or []), "serversLook": sum(s["kind"] != "ok" for s in servers or [])}
+    return {"secrets": SECRETS, "srel": srel, "exists": os.path.isdir(SECRETS), "inside": bool(srel),
+            "pairs": pairs, "notAdopted": not_adopted, "servers": servers, "counts": counts,
+            "states": {k: list(v) for k, v in PAIR_STATES.items()}, "home": HOME}
+
+
+def file_info(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {"exists": False}
+    return {"exists": True, "size": st.st_size, "edited": fmt_time(st.st_mtime), "sha": sha256(path)}
+
+
+def api_secrets_pair(q):
+    copy = clean_rel(q_get(q, "copy", ""))
+    match = [(m, c) for m, c in read_pairs() if c == copy]
+    if not match:
+        raise ApiError(404, "%s is not paired" % copy)
+    m = match[0][0]
+    mf, cf = inside(SECRETS, m), inside(ROOT, copy)
+    last = read_pair_state().get(copy, (None, None))
+    st = pair_state(m, copy, last[1] if last[0] == m else None)
+    others = [c for mm, c in read_pairs() if mm == m and c != copy]
+    out = {"master": m, "copy": copy, "state": st, "masterPath": mf, "copyPath": cf,
+           "masterInfo": file_info(mf), "copyInfo": file_info(cf), "otherCopies": others,
+           "kv": matches(os.path.basename(copy), KV_NAMES) or matches(os.path.basename(m), KV_NAMES),
+           "text": False, "lines": []}
+    texts = [p for p in (mf, cf) if os.path.isfile(p)]
+    if texts and all(is_text(p) and os.path.getsize(p) <= MAX_PREVIEW for p in texts):
+        out["text"] = True
+        if len(texts) == 2 and out["masterInfo"]["sha"] != out["copyInfo"]["sha"]:
+            with open(mf, encoding="utf-8", errors="replace") as f:
+                a = f.read().splitlines()
+            with open(cf, encoding="utf-8", errors="replace") as f:
+                b = f.read().splitlines()
+            out["lines"] = list(difflib.unified_diff(a, b, "master", "project copy", lineterm=""))
+    return out
+
+
 GET_ROUTES = {
     "/api/summary": api_summary, "/api/project": api_project, "/api/file": api_file,
     "/api/preview": api_preview, "/api/diff": api_diff, "/api/browse": api_browse,
     "/api/candidates": api_candidates, "/api/extras": api_extras, "/api/ping": api_ping,
+    "/api/secrets": api_secrets, "/api/secrets/pair": api_secrets_pair,
 }
 
 
@@ -965,7 +1190,55 @@ def api_recover(body):
 
 GET_ROUTES.update({"/api/backups": api_backups, "/api/drives": api_drives, "/api/missing": api_missing})
 
+
+def paired_copy(body):
+    copy = clean_rel(body.get("copy", ""))
+    if not any(c == copy for _m, c in read_pairs()):
+        raise ApiError(404, "%s is not paired" % copy)
+    return copy
+
+
+def api_secrets_adopt(body):
+    rel = clean_rel(body.get("path", ""))
+    if not rel or not os.path.exists(inside(ROOT, rel)):
+        raise ApiError(404, "Not found: %s" % rel)
+    return run_script(["adopt", rel] + (["--dry-run"] if body.get("dry") else []))
+
+
+def api_secrets_resolve(body):
+    keep = body.get("keep")
+    if keep not in ("master", "project"):
+        raise ApiError(400, "Choose master or project.")
+    return run_script(["resolve", paired_copy(body), "--keep", keep])
+
+
+def api_secrets_unpair(body):
+    return run_script(["unpair", paired_copy(body)])
+
+
+def api_secrets_open(body):
+    what = body.get("what")
+    if what == "folder":
+        subprocess.Popen(["open", SECRETS])
+        return {"ok": True}
+    if what == "pairs":
+        full = PAIRS
+    elif what == "master":
+        m = [mm for mm, c in read_pairs() if c == paired_copy(body)][0]
+        full = inside(SECRETS, m)
+    elif what == "mirror":
+        full = inside(os.path.join(SECRETS, "servers", "env"), clean_rel(body.get("path", "")))
+    else:
+        raise ApiError(400, "Unknown target")
+    while not os.path.exists(full) and full != SECRETS:
+        full = os.path.dirname(full)
+    subprocess.Popen(["open", "-R", full] if os.path.isfile(full) else ["open", full])
+    return {"ok": True}
+
+
 POST_ROUTES = {
+    "/api/secrets/adopt": api_secrets_adopt, "/api/secrets/resolve": api_secrets_resolve,
+    "/api/secrets/unpair": api_secrets_unpair, "/api/secrets/open": api_secrets_open,
     "/api/sync": api_sync, "/api/offsite": api_offsite, "/api/restore": api_restore, "/api/extras/add": api_extras_add,
     "/api/extras/remove": api_extras_remove, "/api/open": api_open, "/api/quit": api_quit,
     "/api/usb/setup": api_usb_setup, "/api/usb/now": api_usb_now, "/api/usb/remove": api_usb_remove,

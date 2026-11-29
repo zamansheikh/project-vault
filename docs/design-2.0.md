@@ -1,6 +1,6 @@
 # Project Vault 2.0: one secrets folder, synced copies
 
-Status: stages 1 and 2 built (CLI); stages 3 and 4 planned.
+Status: stages 1 to 3 built (CLI and the Secrets view in the window); stage 4 planned.
 
 ## The problem
 
@@ -66,8 +66,9 @@ project copies both keep every version, as in 1.x.
 
 1. **`vault check`** (read-only). Built.
 2. **`adopt`, `pair`, `unpair`, `resolve`, two-way sync in `vault sync`.** Built.
-3. **Secrets tab in the window**: the same report and actions, and editing a
-   master in place.
+3. **Secrets view in the window**: the same report and actions (adopt with a
+   preview, settle conflicts, unpair, version history), and server snapshots.
+   Built. Editing a master in place comes later.
 4. **One folder**: move the vault's history, logs and state into
    `_Secrets/.vault/` and retire `_ProjectVault/` (copy, verify, then switch;
    the old folder is kept until you remove it). Faster sync with file-change

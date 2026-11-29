@@ -168,6 +168,22 @@ in your browser, but it is served only from your own Mac.
 <img src="docs/backups.png" alt="The Backups menu: automatic backup is on with a Back up now button; the backup password is set; the cloud copy is on with its newest copy listed; the USB drive is plugged in, ExFAT, opens on Mac and Windows, with its two newest copies and buttons to copy now, show in Finder, change drive or stop using it.">
 
 
+- **Secrets view** (the **Files | Secrets** switch at the top). Everything in the
+  [secrets folder](#one-secrets-folder-master-copies), in one place:
+  - every pair, grouped by project, with its state; **Needs attention** lists
+    the ones that are not in sync, and conflicts show a red badge on the switch
+  - a pair's master and project copy side by side (size, last edit, SHA-256,
+    Show in Finder) and what differs between them, values hidden until you tick
+    **Show values**; settle a conflict with **Keep the master** or **Keep the
+    project copy**, see the master's **Version history**, or **Unpair**
+  - **Not in secrets yet**: project secrets without a master, and those already
+    in the secrets folder byte for byte; **Adopt this file** or **Adopt project**
+    first shows where each file goes, then does it
+  - **Server snapshots**: the server `.env` copies in `servers/env/` and how
+    each compares with your local file
+
+  <img src="docs/secrets.png" alt="The Secrets view: counters for pairs in sync, conflicts, files not in the secrets folder yet and server snapshots; a list of pairs grouped by project with each master under its project file; a selected .env pair in conflict, with its master and project copy side by side, buttons to keep either one, and the differences with the values hidden.">
+
 - **Backups menu.** Everything about keeping copies, in one place:
   - turn automatic backup on or off, or **Back up now**
   - set or change the backup password

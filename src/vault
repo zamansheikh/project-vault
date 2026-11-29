@@ -10,7 +10,7 @@ umask 077
 # BSD tools first: the script relies on macOS stat/cp/diff flags.
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 APP_DIR="${0:A:h}"
 # Written by install.sh: ROOT (the folder that holds your projects) and VAULT.
 CONFIG="${VAULT_CONFIG:-$HOME/Library/Application Support/ProjectVault/config}"
@@ -1558,7 +1558,7 @@ case ${1:-help} in
   open)    open "$VAULT" ;;
   ui)
     shift
-    export VAULT_ROOT="$ROOT" VAULT_DIR="$VAULT"
+    export VAULT_ROOT="$ROOT" VAULT_DIR="$VAULT" VAULT_SECRETS="$SECRETS"
     exec /usr/bin/python3 "$APP_DIR/vault_ui.py" "$@" ;;
   version|-v|--version) print -r -- "Project Vault $VERSION" ;;
   _write-job) write_plist ;;   # used by install.sh

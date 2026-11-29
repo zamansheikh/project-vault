@@ -893,11 +893,53 @@ def api_edit_load(q):
             "pair": pair_info(rel), "inSecrets": bool(secrets_rel()) and rel.startswith(secrets_rel() + "/")}
 
 
+def snapshots_for(rel):
+    """Server snapshots whose local file is rel (or, for a master, one of its copies)."""
+    targets = {rel}
+    info = pair_info(rel)
+    if info and info["role"] == "master":
+        targets |= {c["copy"] for c in info["copies"]}
+    if info and info["role"] == "copy":
+        targets.add(info["copy"])
+    return [e for e in server_snapshots() or [] if e.get("local_counterpart") in targets]
+
+
+def api_edit_sources(q):
+    """What the editor can compare a file with: server snapshots and older versions."""
+    rel, _full = editable(q_get(q, "path", ""))
+    out = []
+    for e in snapshots_for(rel):
+        out.append({"kind": "server", "id": e["mirror"],
+                    "label": "Server %s: %s" % (e["server"], e["server_file"]), "status": e.get("label")})
+    if os.path.isfile(os.path.join(CUR, rel)):
+        vs, cur_v, _ = versions(rel)
+        for v in reversed(vs):
+            out.append({"kind": "version", "id": str(v["v"]),
+                        "label": "Version v%d, %s%s" % (v["v"], v["edited"], " (latest backup)" if v["current"] else "")})
+    return {"sources": out}
+
+
+def api_edit_source(q):
+    rel, _full = editable(q_get(q, "path", ""))
+    kind, sid = q_get(q, "kind", ""), q_get(q, "id", "")
+    if kind == "server":
+        if not any(e["mirror"] == sid for e in snapshots_for(rel)):
+            raise ApiError(404, "That snapshot does not belong to this file.")
+        path = inside(os.path.join(SECRETS, "servers", "env"), clean_rel(sid))
+        if not os.path.isfile(path) or os.path.getsize(path) > MAX_EDIT or not is_text(path):
+            raise ApiError(400, "The snapshot cannot be read as text.")
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return {"text": f.read().replace("\r\n", "\n")}
+    if kind == "version":
+        return {"text": read_version_text(rel, int(sid)).replace("\r\n", "\n")}
+    raise ApiError(400, "Unknown source.")
+
+
 GET_ROUTES = {
     "/api/summary": api_summary, "/api/project": api_project, "/api/file": api_file,
     "/api/preview": api_preview, "/api/diff": api_diff, "/api/browse": api_browse,
     "/api/candidates": api_candidates, "/api/extras": api_extras, "/api/ping": api_ping,
-    "/api/edit/load": api_edit_load,
+    "/api/edit/load": api_edit_load, "/api/edit/sources": api_edit_sources, "/api/edit/source": api_edit_source,
     "/api/secrets": api_secrets, "/api/secrets/pair": api_secrets_pair, "/api/secrets/server": api_secrets_server,
 }
 

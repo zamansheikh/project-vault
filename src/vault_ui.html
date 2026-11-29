@@ -280,6 +280,18 @@ dialog.editor .dlg{height:100%;max-height:none}
 .kvt .del{appearance:none;border:0;background:none;color:var(--faint);cursor:pointer;font-size:15px;line-height:1;padding:4px 6px;border-radius:2px}
 .kvt .del:hover{color:var(--bad);background:var(--bad-bg)}
 .kv-add{margin-top:10px}
+.listtools{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 12px;border-bottom:1px solid var(--border);background:var(--panel)}
+.listtools .filters{margin:0}
+.listtools select{padding:4px 8px;font-size:12.5px}
+.mhead{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+.mhead select{min-width:340px;max-width:100%}
+.mtools{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+.mtools .filters{margin:0}
+.mtools .mq{width:200px;padding:5px 9px}
+.mtools select{padding:5px 8px}
+.mbulk{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+.btn.mini{padding:3px 9px;font-size:12px}
+.tbl.cmp tr.cmp-done td{background:var(--ok-bg)!important}
 .ed-foot{padding:10px 18px;border-top:1px solid var(--border);display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .ed-status{font-size:12.5px;color:var(--muted);display:flex;gap:10px;align-items:center;flex-wrap:wrap;min-width:0;flex:1}
 .ed-status .dirty{color:var(--warn);font-weight:600}
@@ -351,6 +363,7 @@ dialog.editor .dlg{height:100%;max-height:none}
         <nav class="ed-tabs" id="edTabs">
           <button data-tab="text" class="on">Text</button>
           <button data-tab="kv" id="edTabKv">Settings</button>
+          <button data-tab="merge" id="edTabMerge">Compare</button>
           <button data-tab="diff">Changes<span class="n" id="edDiffN"></span></button>
         </nav>
         <div class="ed-tools">
@@ -368,6 +381,7 @@ dialog.editor .dlg{height:100%;max-height:none}
           <textarea class="ed-ta" id="edTa" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" aria-label="File content"></textarea></div>
       </div>
       <div class="ed-pane" id="edKv" hidden></div>
+      <div class="ed-pane" id="edMerge" hidden></div>
       <div class="ed-pane" id="edDiff" hidden><pre class="code diff" id="edDiffPre" style="max-height:none"></pre></div>
     </div>
     <div class="ed-foot">
@@ -1350,7 +1364,8 @@ $("#restoreClose").addEventListener("click", () => $("#restoreDialog").close());
 
 /* ---------- Secrets view: master copies and their project copies ---------- */
 
-const SX = { srvReveal: false, srvAll: false, srv: null, data: null, section: null, sel: null, search: "", reveal: false, pair: null, adopt: null };
+const SX = { srvReveal: false, srvAll: false, srv: null, cf: new Set(["differs", "server", "local"]), cq: "", csort: "status",
+            sf: "all", ssort: "server", psort: "project", data: null, section: null, sel: null, search: "", reveal: false, pair: null, adopt: null };
 const SEC_GROUPS = [
   ["attention", "Needs attention"], ["pairs", "All pairs"], ["adopt", "Not in secrets yet"], ["servers", "Server snapshots"],
 ];
@@ -1432,8 +1447,15 @@ function renderSecList() {
   const selId = SX.sel && SX.sel.id;
   if (SX.section === "attention" || SX.section === "pairs") {
     const list = d.pairs.filter(p => (SX.section === "pairs" || p.state !== "in sync") && hit(p.copy, p.master));
-    const groups = byProject(list, p => p.project);
-    const rows = groups.map(([proj, ps]) =>
+    const sorder = { conflict: 0, "copy changed": 1, "master changed": 1, "copy out": 2, "master back": 2, "both missing": 3, "project not here": 4, "in sync": 5 };
+    const flat = p => `<tr class="${selId === p.copy ? "sel" : ""}" data-kind="pair" data-id="${esc(p.copy)}" tabindex="0">` +
+      `<td><div class="mono fname">${esc(p.copy)}</div><div class="mono master small" title="Master">${esc(srelPath(p.master))}</div></td>` +
+      `<td class="nowrap right">${pairChip(p.state)}</td></tr>`;
+    const groups = SX.psort === "project" ? byProject(list, p => p.project) : [];
+    const rows = SX.psort !== "project"
+      ? [...list].sort(SX.psort === "state" ? (a, b) => (sorder[a.state] ?? 9) - (sorder[b.state] ?? 9) || a.copy.localeCompare(b.copy)
+                                            : (a, b) => base(a.copy).localeCompare(base(b.copy)) || a.copy.localeCompare(b.copy)).map(flat).join("")
+      : groups.map(([proj, ps]) =>
       `<tr class="grp"><td colspan="2">${esc(proj)}</td></tr>` + ps.map(p =>
         `<tr class="${selId === p.copy ? "sel" : ""}" data-kind="pair" data-id="${esc(p.copy)}" tabindex="0">` +
         `<td><div class="mono fname">${esc(shortIn(p.copy, proj))}</div>` +
@@ -1443,7 +1465,10 @@ function renderSecList() {
     const sub = SX.section === "pairs"
       ? `Each project file is kept identical to its master in <span class="mono">${esc(d.srel)}</span>, both ways.`
       : `Pairs that are not in sync yet. Conflicts need you; the rest are handled by the next sync.`;
-    pane.innerHTML = head("Pairs", title, sub, SX.section === "attention" && list.some(p => p.state !== "conflict") ? `<button class="btn primary" data-sact="sync">Sync now</button>` : "") +
+    const ptools = `<div class="listtools"><span class="muted small">${list.length} pair${list.length === 1 ? "" : "s"}</span>` +
+      `<select id="listSort" aria-label="Sort"><option value="project" ${SX.psort === "project" ? "selected" : ""}>Group by project</option>` +
+      `<option value="state" ${SX.psort === "state" ? "selected" : ""}>Sort by state</option><option value="name" ${SX.psort === "name" ? "selected" : ""}>Sort by file name</option></select></div>`;
+    pane.innerHTML = head("Pairs", title, sub, SX.section === "attention" && list.some(p => p.state !== "conflict") ? `<button class="btn primary" data-sact="sync">Sync now</button>` : "") + (list.length ? ptools : "") +
       (rows ? `<table class="tbl files"><thead><tr><th>Project file <span class="muted" style="font-weight:500">and its master</span></th><th class="right">State</th></tr></thead><tbody>${rows}</tbody></table>`
         : emptyState(term() ? "Nothing matches" : SX.section === "pairs" ? "No pairs yet" : "Everything is in sync",
             term() ? "Try another search." : SX.section === "pairs" ? "Adopt a project's secrets to pair them." : "Every project file matches its master."));
@@ -1461,16 +1486,26 @@ function renderSecList() {
       (rows ? `<table class="tbl files"><tbody>${rows}</tbody></table>`
         : emptyState(term() ? "Nothing matches" : "All adopted", term() ? "Try another search." : "Every project secret has a master."));
   } else {
-    const list = (d.servers || []).filter(s => hit(s.mirror, s.status, s.local_counterpart));
+    const all = (d.servers || []).filter(s => hit(s.mirror, s.status, s.local_counterpart));
+    const kinds = { all: () => true, look: s => s.kind === "warn", only: s => s.label === "Server only", ok: s => s.kind === "ok" };
+    const list = all.filter(kinds[SX.sf] || kinds.all);
     const order = { warn: 0, gray: 1, ok: 2 };
-    const groups = byProject(list, s => s.server);
-    const rows = groups.map(([srv, ss]) =>
-      `<tr class="grp"><td colspan="2">${esc(srv)} <span class="muted">· ${esc(ss[0].host || "")}</span></td></tr>` +
-      ss.sort((a, b) => order[a.kind] - order[b.kind] || a.server_file.localeCompare(b.server_file)).map(s =>
-        `<tr class="${selId === s.mirror ? "sel" : ""}" data-kind="server" data-id="${esc(s.mirror)}" tabindex="0">` +
-        `<td class="mono fname">${esc(s.server_file)}</td><td class="nowrap"><span class="chip ${s.kind}">${esc(s.label)}</span></td></tr>`).join("")).join("");
+    const cmp = (a, b) => order[a.kind] - order[b.kind] || a.server_file.localeCompare(b.server_file);
+    const one = s => `<tr class="${selId === s.mirror ? "sel" : ""}" data-kind="server" data-id="${esc(s.mirror)}" tabindex="0">` +
+      `<td class="mono fname">${esc(s.server_file)}${SX.ssort === "server" ? "" : `<div class="master small">${esc(s.server)}</div>`}</td>` +
+      `<td class="nowrap right"><span class="chip ${s.kind}">${esc(s.label)}</span></td></tr>`;
+    const rows = SX.ssort === "server"
+      ? byProject(list, s => s.server).map(([srv, ss]) =>
+          `<tr class="grp"><td colspan="2">${esc(srv)} <span class="muted">· ${esc(ss[0].host || "")}</span></td></tr>` + ss.sort(cmp).map(one).join("")).join("")
+      : [...list].sort(SX.ssort === "status" ? (a, b) => cmp(a, b) || a.server.localeCompare(b.server) : (a, b) => a.server_file.localeCompare(b.server_file)).map(one).join("");
+    const cnt = k => all.filter(kinds[k]).length;
+    const tools = `<div class="listtools"><div class="filters">` +
+      [["all", "All"], ["look", "Needs a look"], ["only", "Server only"], ["ok", "OK"]].map(([k, l]) =>
+        `<button class="fchip ${SX.sf === k ? "on" : ""}" data-sf="${k}">${l} ${cnt(k)}</button>`).join("") +
+      `</div><select id="listSort" aria-label="Sort"><option value="server" ${SX.ssort === "server" ? "selected" : ""}>Group by server</option>` +
+      `<option value="status" ${SX.ssort === "status" ? "selected" : ""}>Sort by status</option><option value="file" ${SX.ssort === "file" ? "selected" : ""}>Sort by file</option></select></div>`;
     pane.innerHTML = head("Server snapshots", "Server .env files",
-      `Read-only copies in <span class="mono">${esc(d.srel)}/servers/env</span>, compared with your local files. They are never paired.`) +
+      `Read-only copies in <span class="mono">${esc(d.srel)}/servers/env</span>, compared with your local files. They are never paired.`) + tools +
       (rows ? `<table class="tbl files"><tbody>${rows}</tbody></table>` : emptyState("Nothing matches", "Try another search."));
   }
 }
@@ -1613,8 +1648,7 @@ function renderServerDetail(s) {
     </div>
     <div class="section">
       <div class="section-head"><h3>Server vs this Mac</h3>
-        <div class="row"><label class="toggle"><input type="checkbox" id="srvAll" ${SX.srvAll ? "checked" : ""}> Show matching settings</label>
-        <label class="toggle"><input type="checkbox" id="srvReveal" ${SX.srvReveal ? "checked" : ""}> Show values</label></div></div>
+        <div class="row"><label class="toggle"><input type="checkbox" id="srvReveal" ${SX.srvReveal ? "checked" : ""}> Show values</label></div></div>
       <div id="srvCompare"><div class="loading" style="padding:0">Comparing…</div></div>
     </div>
     <div class="section">
@@ -1638,19 +1672,35 @@ function renderServerCompare() {
     : v === "" ? `<span class="muted">(empty)</span>` : esc(v);
   const miss = t => `<span class="cmp-miss">${t}</span>`;
   const order = { differs: 0, server: 1, local: 2, same: 3 };
-  const rows = c.rows.filter(r => SX.srvAll || r.state !== "same").sort((a, b) => order[a.state] - order[b.state]);
-  const sum = [
-    n.differs && `<span class="chip warn">${n.differs} different</span>`,
-    n.server && `<span class="chip warn">${n.server} only on the server</span>`,
-    n.local && `<span class="chip gray">${n.local} only on this Mac</span>`,
-    `<span class="chip ok">${n.same} the same</span>`].filter(Boolean).join(" ");
-  el.innerHTML = `<div class="cmp-sum">${sum}</div>
-    <p class="muted small" style="margin:6px 0 10px">Snapshot taken ${esc(c.taken || "earlier")}${c.local ? ` · this Mac: <span class="mono">${esc(c.local)}</span>` : " · no file on this Mac to compare with"}.</p>` +
-    (rows.length ? `<table class="tbl cmp"><thead><tr><th>Setting</th><th>On the server</th><th>On this Mac</th></tr></thead><tbody>` +
+  const q = SX.cq.trim().toLowerCase();
+  const rows = c.rows.filter(r => SX.cf.has(r.state) && (!q || r.key.toLowerCase().includes(q)))
+    .sort((a, b) => SX.csort === "name" ? a.key.localeCompare(b.key) : order[a.state] - order[b.state] || a.key.localeCompare(b.key));
+  const L = { differs: "Different", server: "Only on the server", local: "Only on this Mac", same: "Same" };
+  const can = c.local && c.localExists;
+  const act = r => !can ? "" : r.state === "differs" ? `<button class="btn mini" data-use="${esc(r.key)}">Use server value</button>`
+    : r.state === "server" ? `<button class="btn mini" data-add="${esc(r.key)}">Add to this Mac</button>` : "";
+  el.innerHTML = `
+    <div class="mtools">
+      <div class="filters">${["differs", "server", "local", "same"].map(k => `<button class="fchip ${SX.cf.has(k) ? "on" : ""}" data-cf="${k}">${L[k]} ${n[k]}</button>`).join("")}</div>
+      <input class="filter mq" id="srvQ" placeholder="Filter settings" value="${esc(SX.cq)}" spellcheck="false" autocomplete="off">
+      <select id="srvSort" aria-label="Sort"><option value="status" ${SX.csort === "status" ? "selected" : ""}>Sort: status</option><option value="name" ${SX.csort === "name" ? "selected" : ""}>Sort: name</option></select>
+    </div>
+    ${can ? `<div class="mbulk">
+      <button class="btn" data-srvbulk="add-all" ${n.server ? "" : "disabled"}>Add all missing to this Mac (${n.server})</button>
+      <button class="btn" data-srvbulk="use-all" ${n.differs ? "" : "disabled"}>Use all server values (${n.differs})</button>
+      <button class="btn" data-srvbulk="open">Open in the editor</button>
+      <span class="muted small">Opens the editor with the change made; nothing is saved until you click Save there.</span></div>` : ""}
+    <p class="muted small" style="margin:0 0 10px">Snapshot taken ${esc(c.taken || "earlier")}${c.local ? ` · this Mac: <span class="mono">${esc(c.local)}</span>` : " · no file on this Mac to compare with"}.</p>` +
+    (rows.length ? `<table class="tbl cmp"><thead><tr><th>Setting</th><th>On the server</th><th>On this Mac</th>${can ? `<th style="width:136px"></th>` : ""}</tr></thead><tbody>` +
       rows.map(r => `<tr class="cmp-${r.state}"><td class="mono">${esc(r.key)}</td>` +
         `<td class="mono">${r.state === "local" ? miss("not on the server") : val(r.server)}</td>` +
-        `<td class="mono">${r.state === "server" ? miss(c.localExists ? "missing" : "—") : val(r.local)}</td></tr>`).join("") +
-      `</tbody></table>` : `<p class="muted">Every setting is the same on both. Tick “Show matching settings” to list them.</p>`);
+        `<td class="mono">${r.state === "server" ? miss(c.localExists ? "missing" : "—") : val(r.local)}</td>` +
+        (can ? `<td class="right">${act(r)}</td>` : "") + `</tr>`).join("") +
+      `</tbody></table>` : `<p class="muted">No settings match these filters.</p>`);
+}
+function serverEdit(apply) {
+  const c = SX.srv;
+  openEditor(c.local, { src: "server:" + c.mirror, apply });
 }
 
 /* Adopt: show the dry run first, then do it. */
@@ -1833,11 +1883,18 @@ function edTab(tab) {
   $("#edCode").hidden = tab !== "text";
   $("#edKv").hidden = tab !== "kv";
   $("#edDiff").hidden = tab !== "diff";
+  $("#edMerge").hidden = tab !== "merge";
   $("#edFind").style.visibility = tab === "text" ? "" : "hidden";
   $("#edRevealL").hidden = !(ED.kind === "kv" && tab !== "text");
   if (tab === "text") { $("#edTa").value = ED.text; edRender(); $("#edTa").focus(); }
   if (tab === "kv") edRenderKv();
   if (tab === "diff") edRenderDiff();
+  if (tab === "merge") {
+    renderMerge();
+    edLoadSources().then(() => {
+      if (!ED.src && ED.sources.length) edPickSource(ED.sources[0].kind + ":" + ED.sources[0].id); else renderMerge();
+    });
+  }
 }
 
 function edRenderKv() {
@@ -1895,19 +1952,28 @@ function edFind(dir) {
   edSyncScroll();
 }
 
-async function openEditor(path) {
+async function openEditor(path, opts) {
   let r;
   try { r = await api("/api/edit/load?path=" + enc(path)); } catch (e) { toast(e.message, true); return; }
-  Object.assign(ED, { path: r.path, name: r.name, orig: r.text, text: r.text, sha: r.sha, crlf: r.crlf, kind: r.kind, pair: r.pair, tab: "text", reveal: false, hits: [], hit: -1 });
+  Object.assign(ED, { path: r.path, name: r.name, orig: r.text, text: r.text, sha: r.sha, crlf: r.crlf, kind: r.kind, pair: r.pair, tab: "text", reveal: false, hits: [], hit: -1,
+                      sources: null, src: "", srcText: null, mq: "", flash: new Set() });
   $("#edName").textContent = r.name;
   $("#edPath").textContent = tilde(r.full);
   edNote();
   $("#edTabKv").hidden = r.kind !== "kv";
+  $("#edTabMerge").hidden = r.kind !== "kv";
   $("#edReveal").checked = false;
   $("#edFindQ").value = ""; $("#edFindN").textContent = "";
   $("#editor").showModal();
   edTab("text");
   $("#edTa").setSelectionRange(0, 0); $("#edTa").scrollTop = 0; edSyncScroll();
+  if (opts && opts.src && r.kind === "kv") {
+    ED.src = opts.src; ED.sources = null;
+    edTab("merge");
+    await edLoadSources();
+    await edPickSource(opts.src);
+    if (opts.apply) mergeAction(opts.apply.m, opts.apply.key);
+  }
 }
 function edNote() {
   const p = ED.pair;
@@ -1969,7 +2035,7 @@ $("#edRevert").addEventListener("click", () => {
   ED.text = ED.orig; edTab(ED.tab);
 });
 $("#edTabs").addEventListener("click", e => { const b = e.target.closest("[data-tab]"); if (b) edTab(b.dataset.tab); });
-$("#edReveal").addEventListener("change", e => { ED.reveal = e.target.checked; if (ED.tab === "kv") edRenderKv(); if (ED.tab === "diff") edRenderDiff(); });
+$("#edReveal").addEventListener("change", e => { ED.reveal = e.target.checked; if (ED.tab === "kv") edRenderKv(); if (ED.tab === "diff") edRenderDiff(); if (ED.tab === "merge") renderMerge(); });
 $("#edKv").addEventListener("input", e => { const tr = e.target.closest("tr[data-line]"); if (tr) edKvInput(tr); });
 $("#edKv").addEventListener("change", e => { if (e.target.closest("input.k")) edRenderKv(); });
 $("#edKv").addEventListener("click", e => {
@@ -1992,6 +2058,126 @@ document.addEventListener("click", e => {
 });
 window.addEventListener("beforeunload", e => { if ($("#editor").open && ED.text !== ED.orig) { e.preventDefault(); e.returnValue = ""; } });
 
+/* ---------- editor: compare with a server snapshot or an older version ---------- */
+
+Object.assign(ED, { sources: null, src: "", srcText: null, mf: new Set(["differs", "missing", "extra"]), msort: "status", mq: "", flash: new Set() });
+
+function parseKv(text) {
+  const m = new Map();
+  for (const l of text.split("\n")) {
+    if (/^\s*[#!]/.test(l)) continue;
+    const x = l.match(ED_LINE);
+    if (x) { m.delete(x[3]); m.set(x[3], x[5]); }
+  }
+  return m;
+}
+function setKey(key, value) {
+  const lines = edLines();
+  let at = -1;
+  lines.forEach((l, i) => { const x = l.match(ED_LINE); if (x && !/^\s*[#!]/.test(l) && x[3] === key) at = i; });
+  if (at >= 0) { const x = lines[at].match(ED_LINE); lines[at] = x[1] + (x[2] || "") + x[3] + x[4] + value; }
+  else {
+    let end = lines.length;
+    while (end > 0 && lines[end - 1] === "") end--;
+    lines.splice(end, 0, key + "=" + value);
+  }
+  ED.text = lines.join("\n");
+  ED.flash.add(key);
+}
+function removeKey(key) {
+  ED.text = edLines().filter(l => { const x = l.match(ED_LINE); return !(x && !/^\s*[#!]/.test(l) && x[3] === key); }).join("\n");
+  ED.flash.add(key);
+}
+function mergeRows() {
+  const src = parseKv(ED.srcText || ""), cur = parseKv(ED.text), rows = [];
+  for (const [k, v] of src) rows.push({ key: k, src: v, cur: cur.has(k) ? cur.get(k) : null, state: !cur.has(k) ? "missing" : cur.get(k) === v ? "same" : "differs" });
+  for (const [k, v] of cur) if (!src.has(k)) rows.push({ key: k, src: null, cur: v, state: "extra" });
+  return rows;
+}
+async function edLoadSources() {
+  if (ED.sources) return;
+  try { ED.sources = (await api("/api/edit/sources?path=" + enc(ED.path))).sources; } catch (e) { ED.sources = []; toast(e.message, true); }
+}
+async function edPickSource(key) {
+  ED.src = key; ED.srcText = null; ED.flash = new Set();
+  if (!key) { renderMerge(); return; }
+  const i = key.indexOf(":");
+  try { ED.srcText = (await api(`/api/edit/source?path=${enc(ED.path)}&kind=${key.slice(0, i)}&id=${enc(key.slice(i + 1))}`)).text; }
+  catch (e) { toast(e.message, true); }
+  renderMerge();
+}
+const M_LABEL = { differs: "Different", missing: "Missing here", extra: "Only in this file", same: "Same" };
+function renderMerge() {
+  const el = $("#edMerge");
+  if (!ED.sources) { el.innerHTML = `<div class="loading">Loading…</div>`; return; }
+  if (!ED.sources.length) {
+    el.innerHTML = `<p class="muted">Nothing to compare with yet: this file has no server snapshot and no older version in the vault.</p>`;
+    return;
+  }
+  const opt = ED.sources.map(s => `<option value="${esc(s.kind + ":" + s.id)}" ${ED.src === s.kind + ":" + s.id ? "selected" : ""}>${esc(s.label)}</option>`).join("");
+  const srcName = (ED.sources.find(s => s.kind + ":" + s.id === ED.src) || {}).kind === "server" ? "On the server" : "In that version";
+  let body = "";
+  if (ED.srcText != null) {
+    const all = mergeRows(), n = { differs: 0, missing: 0, extra: 0, same: 0 };
+    all.forEach(r => n[r.state]++);
+    const q = ED.mq.trim().toLowerCase();
+    const order = { differs: 0, missing: 1, extra: 2, same: 3 };
+    const rows = all.filter(r => (ED.mf.has(r.state) || ED.flash.has(r.key)) && (!q || r.key.toLowerCase().includes(q)))
+      .sort((a, b) => ED.msort === "name" ? a.key.localeCompare(b.key) : order[a.state] - order[b.state] || a.key.localeCompare(b.key));
+    const val = v => v == null ? "" : !ED.reveal ? (v === "" ? `<span class="muted">(empty)</span>` : `<span class="mask">••••••••</span>`) : v === "" ? `<span class="muted">(empty)</span>` : esc(v);
+    const act = r => r.state === "differs" ? `<button class="btn mini" data-m="use" data-k="${esc(r.key)}">Use this value</button>`
+      : r.state === "missing" ? `<button class="btn mini" data-m="add" data-k="${esc(r.key)}">Add</button>`
+      : r.state === "extra" ? `<button class="btn mini ghost" data-m="remove" data-k="${esc(r.key)}">Remove</button>` : "";
+    body = `
+      <div class="mtools">
+        <div class="filters">${["differs", "missing", "extra", "same"].map(k =>
+          `<button class="fchip ${ED.mf.has(k) ? "on" : ""}" data-mf="${k}">${M_LABEL[k]} ${n[k]}</button>`).join("")}</div>
+        <input class="filter mq" id="edMq" placeholder="Filter settings" value="${esc(ED.mq)}" spellcheck="false" autocomplete="off">
+        <select id="edMsort" aria-label="Sort"><option value="status" ${ED.msort === "status" ? "selected" : ""}>Sort: status</option><option value="name" ${ED.msort === "name" ? "selected" : ""}>Sort: name</option></select>
+      </div>
+      <div class="mbulk">
+        <button class="btn" data-m="add-all" ${n.missing ? "" : "disabled"}>Add all missing (${n.missing})</button>
+        <button class="btn" data-m="use-all" ${n.differs ? "" : "disabled"}>Use all different values (${n.differs})</button>
+        <button class="btn danger" data-m="replace">Replace the whole file…</button>
+        <span class="muted small">Changes are not saved until you click Save; check them on the Changes tab.</span>
+      </div>` +
+      (rows.length ? `<table class="tbl cmp"><thead><tr><th>Setting</th><th>${srcName}</th><th>This file</th><th style="width:140px"></th></tr></thead><tbody>` +
+        rows.map(r => `<tr class="cmp-${r.state === "missing" ? "server" : r.state === "extra" ? "local" : r.state}${ED.flash.has(r.key) ? " cmp-done" : ""}">
+          <td class="mono">${esc(r.key)}${ED.flash.has(r.key) ? ` <span class="badge ok">changed</span>` : ""}</td>
+          <td class="mono">${r.state === "extra" ? `<span class="cmp-miss">not there</span>` : val(r.src)}</td>
+          <td class="mono">${r.state === "missing" ? `<span class="cmp-miss">missing</span>` : val(r.cur)}</td>
+          <td class="right">${act(r)}</td></tr>`).join("") + `</tbody></table>`
+        : `<p class="muted">No settings match these filters.</p>`);
+  } else if (ED.src) body = `<div class="loading">Loading…</div>`;
+  el.innerHTML = `<div class="mhead"><label class="muted">Compare with</label>
+    <select id="edSrc"><option value="">Choose…</option>${opt}</select></div>` + body;
+}
+function mergeAction(m, key) {
+  const rows = mergeRows();
+  if (m === "use" || m === "add") { const r = rows.find(x => x.key === key); if (r) setKey(key, r.src); }
+  else if (m === "remove") removeKey(key);
+  else if (m === "add-all") rows.filter(r => r.state === "missing").forEach(r => setKey(r.key, r.src));
+  else if (m === "use-all") rows.filter(r => r.state === "differs").forEach(r => setKey(r.key, r.src));
+  else if (m === "replace") {
+    if (!confirm("Replace the whole file with the content you are comparing with?\n\nNothing is saved until you click Save, and the current content stays in the vault history.")) return;
+    ED.text = ED.srcText; ED.flash = new Set(mergeRows().map(r => r.key));
+  }
+  edStatus(); renderMerge();
+}
+$("#edMerge").addEventListener("click", e => {
+  const c = e.target.closest("[data-mf]");
+  if (c) { const k = c.dataset.mf; if (ED.mf.has(k)) ED.mf.delete(k); else ED.mf.add(k); renderMerge(); return; }
+  const b = e.target.closest("[data-m]");
+  if (b && !b.disabled) mergeAction(b.dataset.m, b.dataset.k);
+});
+$("#edMerge").addEventListener("change", e => {
+  if (e.target.id === "edSrc") edPickSource(e.target.value);
+  if (e.target.id === "edMsort") { ED.msort = e.target.value; renderMerge(); }
+});
+$("#edMerge").addEventListener("input", e => {
+  if (e.target.id === "edMq") { ED.mq = e.target.value; const pos = e.target.selectionStart; renderMerge(); const q = $("#edMq"); q.focus(); q.setSelectionRange(pos, pos); }
+});
+
 /* ---------- wiring ---------- */
 
 document.querySelectorAll(".views button").forEach(b => b.addEventListener("click", () => setView(b.dataset.view)));
@@ -2008,10 +2194,24 @@ $("#stats").addEventListener("click", e => {
   renderSecNav(); renderSecList(); renderSecDetailEmpty(); setHash();
 });
 $("#secSearch").addEventListener("input", e => { SX.search = e.target.value; renderSecList(); });
+$("#secDetail").addEventListener("input", e => {
+  if (e.target.id === "srvQ") { SX.cq = e.target.value; const pos = e.target.selectionStart; renderServerCompare(); const q = $("#srvQ"); q.focus(); q.setSelectionRange(pos, pos); }
+});
+$("#secList").addEventListener("change", e => {
+  if (e.target.id === "listSort") { if (SX.section === "servers") SX.ssort = e.target.value; else SX.psort = e.target.value; renderSecList(); }
+});
 for (const id of ["#secList", "#secDetail"]) {
   $(id).addEventListener("click", e => {
     const a = e.target.closest("[data-adopt]");
     if (a) { e.stopPropagation(); openAdopt(a.dataset.adopt); return; }
+    const cf = e.target.closest("[data-cf]");
+    if (cf) { const k = cf.dataset.cf; if (SX.cf.has(k)) SX.cf.delete(k); else SX.cf.add(k); renderServerCompare(); return; }
+    const u = e.target.closest("[data-use],[data-add]");
+    if (u) { serverEdit({ m: u.dataset.use != null ? "use" : "add", key: u.dataset.use ?? u.dataset.add }); return; }
+    const sb = e.target.closest("[data-srvbulk]");
+    if (sb && !sb.disabled) { serverEdit(sb.dataset.srvbulk === "open" ? null : { m: sb.dataset.srvbulk }); return; }
+    const sf = e.target.closest("[data-sf]");
+    if (sf) { SX.sf = sf.dataset.sf; renderSecList(); return; }
     const s = e.target.closest("[data-sact]");
     if (s) { secAction(s.dataset.sact, s); return; }
     const tr = e.target.closest("tr[data-id]");
@@ -2028,7 +2228,11 @@ $("#secList").addEventListener("keydown", e => {
 $("#secDetail").addEventListener("change", e => {
   if (e.target.id === "pairReveal") { SX.reveal = e.target.checked; renderPairDiff(); }
   if (e.target.id === "srvReveal") { SX.srvReveal = e.target.checked; renderServerCompare(); }
-  if (e.target.id === "srvAll") { SX.srvAll = e.target.checked; renderServerCompare(); }
+  if (e.target.id === "srvSort") { SX.csort = e.target.value; renderServerCompare(); }
+  if (e.target.id === "listSort") {
+    if (SX.section === "servers") SX.ssort = e.target.value; else SX.psort = e.target.value;
+    renderSecList();
+  }
 });
 document.querySelector(".sec-foot").addEventListener("click", e => {
   const b = e.target.closest("[data-sopen]");

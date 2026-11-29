@@ -184,14 +184,18 @@ in your browser, but it is served only from your own Mac.
   master its project copies), one click away.
 - **Edit.** Change a file in place: a text editor with line numbers, highlighting
   and find, a **Settings** table for `KEY=value` files (values hidden until you
-  ask), and a **Changes** view before you save. Saving keeps the old content in
+  ask), a **Compare** tab that
+  sets a file side by side with its server snapshot or any older version (use a
+  value, add what is missing, or replace the whole file), and a **Changes** view
+  before you save. Saving keeps the old content in
   history, refuses to overwrite a file that changed on disk meanwhile, and updates
   the other side of a pair at once.
 - **Secrets.** The [secrets folder](#one-secrets-folder-master-copies): every
   pair and its state, a conflict's two sides with **Keep the master** / **Keep
   the project copy**, **Adopt** for project secrets that have no master yet
   (it shows where each file goes first), and each server `.env` snapshot
-  compared with your local file, setting by setting.
+  compared with your local file, setting by setting, with filters, sorting, and
+  **Use server value** / **Add to this Mac** (applied in the editor, saved by you).
 - **Backups.** Automatic backup on or off, the password, the cloud folder and
   the USB drive (drives are never erased).
 - **Restore.** Every file missing from your projects in one list, and **Recover
